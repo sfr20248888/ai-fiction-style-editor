@@ -81,13 +81,13 @@
 │   ├── style_classifier_bge.pkl        # legacy 单视角模型（仅离线对比用）
 │   ├── final_style_library.jsonl       # legacy 语料备份（仅迁移用）
 │   └── style_library.db                # legacy SQLite 备份（仅迁移用）
-├── scripts/                   # 离线语料处理脚本（建池、粗筛、终审、legacy 测试等）
+├── scripts/launch.py          # 一键启动 API + worker
+├── eval/metrics.py            # 约束检查与文本指标（运行时工具层复用）
 ├── web/
 │   ├── index.html
 │   ├── app.js
 │   └── styles.css
-├── notes/                     # 阅读笔记
-└── raw_corpus/                # 原始语料（可选）
+└── raw_corpus/                # 原始语料（可选，本地目录不入库）
 ```
 
 ---
