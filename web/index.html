@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>InkStudio · 多风格小说润色系统</title>
+  <script>
+    (function () {
+      var saved = localStorage.getItem("novel_polisher_theme");
+      document.documentElement.dataset.theme = saved || "light";
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div id="scrollProgress" class="scroll-progress"></div>
+
+  <div class="app-shell">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">IS</div>
+        <div class="brand-copy">
+          <strong>InkStudio</strong>
+          <span>AI Novel Polishing Lab</span>
+        </div>
+      </div>
+
+      <div class="sidebar-section-label">工作空间</div>
+      <nav class="sidebar-nav" role="tablist" aria-label="功能导航">
+        <button type="button" class="tab active" data-tab="single" role="tab" aria-selected="true">
+          <span class="tab-icon">✦</span>
+          <span class="tab-copy"><strong>单句润色</strong><small>短段落精修</small></span>
+        </button>
+        <button type="button" class="tab" data-tab="chapter" role="tab" aria-selected="false">
+          <span class="tab-icon">¶</span>
+          <span class="tab-copy"><strong>整章润色</strong><small>路由 · 融合 · Agent</small></span>
+        </button>
+        <button type="button" class="tab" data-tab="memory" role="tab" aria-selected="false">
+          <span class="tab-icon">◈</span>
+          <span class="tab-copy"><strong>记忆库管理</strong><small>多项目上下文</small></span>
+        </button>
+        <button type="button" class="tab" data-tab="library" role="tab" aria-selected="false">
+          <span class="tab-icon">＋</span>
+          <span class="tab-copy"><strong>风格库扩充</strong><small>ETL · 语义筛选</small></span>
+        </button>
+        <button type="button" class="tab" data-tab="manage" role="tab" aria-selected="false">
+          <span class="tab-icon">☷</span>
+          <span class="tab-copy"><strong>风格库管理</strong><small>画像 · 文段维护</small></span>
+        </button>
+        <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false">
+          <span class="tab-icon">⚙</span>
+          <span class="tab-copy"><strong>系统设置</strong><small>策略 · 质量 · 模型</small></span>
+        </button>
+        <button type="button" class="tab" data-tab="agent" role="tab" aria-selected="false">
+          <span class="tab-icon">◉</span>
+          <span class="tab-copy"><strong>Agent 工作台</strong><small>计划 · 工具 · 审批</small></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button type="button" id="trainBtn" class="train-button">
+          <span class="train-icon">🧠</span>
+          <span><strong>重新训练分类器</strong><small>热加载新模型</small></span>
+        </button>
+        <div class="shortcut-hint"><kbd>Alt</kbd> + <kbd>1~6</kbd> 快速切换</div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <button type="button" id="menuToggle" class="icon-button menu-button" aria-label="打开导航">☰</button>
+        <div class="page-heading">
+          <div class="eyebrow" id="pageEyebrow">WORKSPACE 01</div>
+          <h1 id="pageTitle">单句润色</h1>
+          <p id="pageSubtitle">为短句与短段落精准匹配风格参考。</p>
+        </div>
+        <div class="topbar-actions">
+          <div id="statusBadge" class="status">正在连接服务...</div>
+          <button type="button" id="themeToggle" class="icon-button" aria-label="切换主题">◐</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <section id="panel-single" class="panel active" role="tabpanel">
+          <div class="grid two-col">
+            <form id="singleForm" class="card form-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">01 / POLISH</div>
+                  <h2>单句 / 短段落润色</h2>
+                  <p class="muted">指定风格后，系统会召回同风格片段作为节奏参考。</p>
+                </div>
+              </div>
+
+              <div id="singleEnabledHint" class="enabled-hint"></div>
+
+              <div class="field">
+                <label for="single-polish-mode">润色模式</label>
+                <select id="single-polish-mode">
+                  <option value="normal">🌟 默认润色</option>
+                  <option value="expand">🔥 强力扩写</option>
+                  <option value="condense">✂️ 智能精简</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label>风格选择（可多选）</label>
+                <div id="singleStylePicker" class="style-picker">
+                  <div class="empty-state small">正在加载风格库...</div>
+                </div>
+                <button type="button" id="clearSingleStylesBtn" class="btn ghost small-btn inline-btn">清空多选，使用单选模式</button>
+              </div>
+
+              <div id="singleWeightsPanel" class="weights-panel" hidden>
+                <div class="card-head compact">
+                  <div>
+                    <h3>融合权重分配</h3>
+                    <p class="muted small">拖动滑块调整比例，系统会自动归一化到 100%。</p>
+                  </div>
+                  <strong id="singleWeightTotal" class="badge">100%</strong>
+                </div>
+                <div id="singleWeightSliders" class="weight-sliders"></div>
+              </div>
+
+              <div class="field">
+                <label for="singleText">输入文本</label>
+                <textarea id="singleText" rows="8">他拔出刀，冷冷地看着对方。</textarea>
+              </div>
+
+              <button type="submit" id="singleBtn" class="btn primary btn-block">开始润色 <span class="btn-arrow">→</span></button>
+            </form>
+
+            <div class="card result-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">OUTPUT</div>
+                  <h2>润色结果</h2>
+                  <p id="singleMeta" class="muted">等待生成</p>
+                </div>
+              </div>
+              <div id="singleResult" class="empty-state">润色后的文本会显示在这里。</div>
+              <div id="singleRefs" class="ref-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-chapter" class="panel" role="tabpanel" hidden>
+          <div class="grid chapter-grid">
+            <form id="chapterForm" class="card form-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">02 / PIPELINE</div>
+                  <h2>整章智能分段润色</h2>
+                  <p class="muted">按自然段切分，先分析路由，再人工确认并逐段调用 Agent 生成。</p>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="chapterStyle">全局兜底风格</label>
+                <select id="chapterStyle"></select>
+              </div>
+
+              <div class="field">
+                <label for="chapter-polish-mode">润色模式</label>
+                <select id="chapter-polish-mode">
+                  <option value="normal">🌟 默认润色</option>
+                  <option value="expand">🔥 强力扩写</option>
+                  <option value="condense">✂️ 智能精简</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="chapterMemoryId">关联小说记忆库（可选）</label>
+                <select id="chapterMemoryId"><option value="">不使用记忆库</option></select>
+                <p class="muted small">选择后，后端会自动检索设定并继承该库的 last_context 作为前情提要。</p>
+              </div>
+
+              <div class="field">
+                <label for="chapterText">粘贴整章内容</label>
+                <textarea id="chapterText" rows="16">天渐渐黑了，雪花大片大片地落下来，远处的村庄像一只伏在荒野里的死兽，没有一点生息。
+
+他握紧了刀把，眼神一冷，猛然向前跨出一步，刀刃划破空气，直直劈向敌人的面门！
+
+对方身子一矮，堪堪躲过这一击，顺势用肩膀撞向他的胸口。他来不及收刀，只能用左臂硬抗，只听咔嚓一声，骨头似乎裂开了。
+
+他在心里痛苦地想着，自己难道真的要死在这个荒无人烟的地方了吗？他想起了家乡的桃花，还有母亲做的热汤面。</textarea>
+              </div>
+
+              <button type="button" id="inspireBtn" class="btn ghost btn-block">💡 卡文了？找灵感</button>
+              <button type="button" id="rhythmBtn" class="btn ghost btn-block">📊 生成章节体检报告</button>
+              <div id="rhythmReport" class="rhythm-report" hidden></div>
+
+              <button type="button" id="analyzeBtn" class="btn primary btn-block">1. 智能段落分析与路由 <span class="btn-arrow">→</span></button>
+
+              <div id="chapterProgress" class="progress" hidden>
+                <div id="chapterProgressBar" class="progress-bar"></div>
+              </div>
+              <p id="chapterStatus" class="muted"></p>
+            </form>
+
+            <div class="card result-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">REVIEW</div>
+                  <h2>段落路由与润色结果</h2>
+                  <p id="chapterMeta" class="muted">尚未分析章节 · 多风格融合结果会显示权重比例</p>
+                </div>
+                <div class="head-actions">
+                  <button type="button" id="confirmBtn" class="btn primary" disabled>2. 确认并润色</button>
+                  <button type="button" id="downloadBtn" class="btn ghost" disabled>下载章节</button>
+                </div>
+              </div>
+              <div id="enabledStylesHint" class="enabled-hint"></div>
+              <div id="analysisList" class="analysis-list">
+                <div class="empty-state">点击左侧“智能段落分析与路由”，查看每段的风格建议。</div>
+              </div>
+              <div id="chapterResults" class="result-list" hidden></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-memory" class="panel" role="tabpanel" hidden>
+          <div class="grid two-col">
+            <form id="memoryCreateForm" class="card form-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">03 / MEMORY</div>
+                  <h2>新建小说记忆库</h2>
+                  <p class="muted">按小说/项目分别管理设定、人物关系与世界观语料。</p>
+                </div>
+              </div>
+              <div class="field">
+                <label for="memoryName">记忆库名称</label>
+                <input id="memoryName" type="text" placeholder="例如：斗破苍穹" />
+              </div>
+              <button type="submit" id="createMemoryBtn" class="btn primary btn-block">创建记忆库 <span class="btn-arrow">→</span></button>
+            </form>
+
+            <div class="card result-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">LIBRARIES</div>
+                  <h2>已有记忆库</h2>
+                  <p class="muted small">点击卡片展开详情、追加语料或删除记忆库。</p>
+                  <p id="memoryListMeta" class="muted">正在加载记忆库...</p>
+                </div>
+              </div>
+              <div id="memoryList" class="memory-list-grid">
+                <div class="empty-state">正在加载...</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-library" class="panel" role="tabpanel" hidden>
+          <div class="grid two-col">
+            <form id="screenForm" class="card form-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">04 / CORPUS</div>
+                  <h2>自定义风格筛选</h2>
+                  <p class="muted">上传 TXT，通过语义相似度与 ETL 清洗提取候选片段。</p>
+                </div>
+              </div>
+
+              <div class="mode-switch" role="radiogroup" aria-label="筛选模式">
+                <label><input type="radio" name="screenMode" value="new" checked /> 创建新风格</label>
+                <label><input type="radio" name="screenMode" value="existing" /> 扩充已有风格</label>
+              </div>
+
+              <div id="newStyleFields">
+                <div class="field">
+                  <label for="styleName">新风格名称</label>
+                  <input id="styleName" type="text" placeholder="例如：绮丽·世情" />
+                </div>
+                <div class="field">
+                  <label for="referenceText">参考范文</label>
+                  <textarea id="referenceText" rows="5" placeholder="粘贴一小段能代表该风格的文字，用于计算语义相似度"></textarea>
+                </div>
+              </div>
+
+              <div id="existingStyleFields" hidden>
+                <div class="field">
+                  <label for="existingStyle">选择已有风格</label>
+                  <select id="existingStyle"></select>
+                  <p class="muted small">无需填写范文，系统会自动计算该风格库的 BGE 质心作为参考标准。</p>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="libraryFile">语料文件</label>
+                <label class="file-picker" for="libraryFile">
+                  <input id="libraryFile" type="file" accept=".txt,text/plain" />
+                  <span id="fileName">选择 TXT 文件</span>
+                </label>
+              </div>
+
+              <details class="advanced">
+                <summary>筛选参数</summary>
+                <div class="field-group">
+                  <div class="field">
+                    <label for="threshold">相似度阈值</label>
+                    <input id="threshold" type="number" value="0.65" min="0.01" max="0.99" step="0.01" />
+                  </div>
+                  <div class="field">
+                    <label for="minLength">最短片段字数</label>
+                    <input id="minLength" type="number" value="100" min="1" step="1" />
+                  </div>
+                  <div class="field">
+                    <label for="topN">最多展示条数</label>
+                    <input id="topN" type="number" value="200" min="1" step="1" />
+                  </div>
+                </div>
+              </details>
+
+              <button type="submit" id="screenBtn" class="btn primary btn-block">开始智能筛选 <span class="btn-arrow">→</span></button>
+            </form>
+
+            <div class="card result-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">REVIEW</div>
+                  <h2>人工审核与确认入库</h2>
+                  <p id="candidateMeta" class="muted">尚未筛选候选片段</p>
+                </div>
+                <span id="candidateCount" class="badge">0 条</span>
+              </div>
+              <div id="qualityReport" class="quality-report" hidden></div>
+              <div class="selection-toolbar">
+                <div class="toolbar-actions">
+                  <button type="button" id="selectAllBtn" class="btn ghost small-btn">全选</button>
+                  <button type="button" id="clearSelectionBtn" class="btn ghost small-btn">清空勾选</button>
+                </div>
+                <div class="toolbar-count">
+                  <label for="commitLimit">仅入库已勾选中的前</label>
+                  <input id="commitLimit" type="number" min="1" value="1" />
+                  <span>条</span>
+                  <button type="button" id="commitLimitedBtn" class="btn primary small-btn" disabled>按数量入库</button>
+                  <button type="button" id="download-btn" class="btn ghost small-btn">📥 按数量下载</button>
+                </div>
+              </div>
+              <div id="candidateList" class="candidate-list">
+                <div class="empty-state">筛选后的候选片段会显示在这里，勾选后可指定任意数量入库。</div>
+              </div>
+              <button type="button" id="commitBtn" class="btn primary btn-block" disabled>全部已勾选入库（0 条）</button>
+              <p class="muted small">可先勾选需要的片段，再指定其中前 N 条入库；入库后会自动重建索引并刷新风格列表。</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-manage" class="panel" role="tabpanel" hidden>
+          <div class="grid manage-grid">
+            <aside class="card style-directory">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">05 / STYLES</div>
+                  <h2>风格目录</h2>
+                  <p id="directoryMeta" class="muted">正在加载风格库...</p>
+                </div>
+              </div>
+              <div class="directory-toolbar">
+                <p class="muted small">勾选左侧方框，决定哪些风格参与整章路由。</p>
+                <div class="toolbar-actions">
+                  <button type="button" id="selectAllStylesBtn" class="btn ghost small-btn">全选</button>
+                  <button type="button" id="clearStylesBtn" class="btn ghost small-btn">全不选</button>
+                </div>
+              </div>
+              <div id="styleDirectory" class="style-list">
+                <div class="empty-state">正在加载...</div>
+              </div>
+            </aside>
+
+            <div class="card result-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">DETAIL</div>
+                  <h2 id="manageTitle">文段明细管理</h2>
+                  <p id="manageMeta" class="muted">请先从左侧选择风格库</p>
+                </div>
+                <button type="button" id="deleteSelectedBtn" class="btn ghost danger" disabled>🗑️ 批量删除选中文段</button>
+              </div>
+
+              <div class="analysis-card">
+                <div class="analysis-head">
+                  <h3>风格特征解释器 · 风格画像</h3>
+                  <p class="muted small">TF-IDF + TextRank 提取，DeepSeek 凝练标签与风格总结。</p>
+                </div>
+                <div id="stylePortrait" class="portrait-card">
+                  <div class="empty-state">选择风格库后生成风格画像</div>
+                </div>
+              </div>
+
+              <div class="batch-filter">
+                <input id="batchFilter" type="text" placeholder="按批次号溯源，留空查看全部" />
+                <button type="button" id="batchFilterBtn" class="btn ghost small-btn">按批次筛选</button>
+              </div>
+
+              <details class="advanced">
+                <summary>➕ 手动添加文段</summary>
+                <div class="field">
+                  <label for="newSegmentText">直接粘贴一段文字，加入当前选中的风格库</label>
+                  <textarea id="newSegmentText" rows="4" placeholder="粘贴要添加的文段..."></textarea>
+                </div>
+                <button type="button" id="addSegmentBtn" class="btn primary small-btn" disabled>添加到当前风格</button>
+              </details>
+
+              <div id="manageLoading" class="loading-banner" hidden>数据修改中，请稍候...</div>
+              <div id="segmentList" class="segment-list">
+                <div class="empty-state">请从左侧选择一个风格库</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-settings" class="panel" role="tabpanel" hidden>
+          <div class="grid two-col">
+            <form id="settingsForm" class="card form-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">06 / SETTINGS</div>
+                  <h2>系统设置</h2>
+                  <p class="muted">设置保存在浏览器本地，并随润色请求自动发送给后端。</p>
+                </div>
+                <span class="badge">LOCAL STORAGE</span>
+              </div>
+
+              <div class="field">
+                <label>上下文策略</label>
+                <div class="mode-switch" role="radiogroup" aria-label="上下文策略">
+                  <label><input type="radio" name="context-strategy" value="parallel" checked /> 并发处理</label>
+                  <label><input type="radio" name="context-strategy" value="serial" /> 串行继承</label>
+                </div>
+                <p class="muted small">并发模式：最多同时润色 3 段，每段携带上一段原文辅助衔接；串行继承：逐段执行，把上一段润色结果作为下一段的前情上下文，衔接更强但更慢。</p>
+              </div>
+
+              <div class="field">
+                <label for="setting-quality-gate">质量门禁严格度</label>
+                <select id="setting-quality-gate">
+                  <option value="high">high · 宽松 / 容易重试</option>
+                  <option value="medium" selected>medium · 中等默认</option>
+                  <option value="low">low · 关闭重试</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="setting-default-memory">默认小说记忆库</label>
+                <select id="setting-default-memory">
+                  <option value="">不使用记忆库</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="setting-temperature">AI 创作发散度 (Temperature)：<span id="temperatureValue">0.7</span></label>
+                <input id="setting-temperature" type="range" min="0.1" max="1.0" step="0.1" value="0.7" />
+              </div>
+
+              <div class="field">
+                <label for="setting-skip-short">少于 10 字的短段落</label>
+                <select id="setting-skip-short">
+                  <option value="1" selected>默认保留原文（不润色）</option>
+                  <option value="0">照常润色</option>
+                </select>
+                <p class="muted small">选择「默认保留原文」后，整章分析结果里少于 10 字的段落会预先勾上「本段不改」，仍可手动取消。</p>
+              </div>
+
+              <div class="field">
+                <label for="setting-role">AI 角色定位</label>
+                <select id="setting-role">
+                  <option value="master_writer">大神写手</option>
+                  <option value="strict_editor">严谨编辑</option>
+                  <option value="shuangwen_writer">爽文写手</option>
+                </select>
+              </div>
+
+              <button type="submit" id="saveSettingsBtn" class="btn primary btn-block">保存设置 <span class="btn-arrow">→</span></button>
+            </form>
+
+            <div class="card result-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">PREVIEW</div>
+                  <h2>当前生效策略</h2>
+                  <p class="muted">润色模式仍可在单句/整章操作区临时切换。</p>
+                </div>
+              </div>
+              <pre id="settingsPreview" class="settings-preview"></pre>
+              <div class="empty-state">
+                风格库启用状态已统一放在“风格库管理”页；系统设置不再重复放置这些开关。
+              </div>
+            </div>
+          </div>
+        </section>
+        <section id="panel-agent" class="panel" role="tabpanel" hidden>
+          <div class="grid agent-grid">
+            <form id="agentForm" class="card form-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">07 / AGENT</div>
+                  <h2>Agent 运行工作台</h2>
+                  <p class="muted">一次运行会经过计划、检索、初稿、自检、门禁、定向修复与人工审批。</p>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="agentApiKey">访问密钥（API Key）</label>
+                <input id="agentApiKey" type="password" autocomplete="off" placeholder="填写 .env 中 AGENT_API_KEYS 冒号前的 key，仅保存在本机浏览器" />
+              </div>
+
+              <div class="field">
+                <label for="agentStyle">目标风格</label>
+                <select id="agentStyle"></select>
+              </div>
+
+              <div class="field-group">
+                <div class="field">
+                  <label for="agentMode">润色模式</label>
+                  <select id="agentMode">
+                    <option value="normal">默认润色</option>
+                    <option value="expand">强力扩写</option>
+                    <option value="condense">智能精简</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="agentMemory">关联记忆库</label>
+                  <select id="agentMemory"><option value="">不使用记忆库</option></select>
+                </div>
+                <div class="field">
+                  <label for="agentGate">质量门禁</label>
+                  <select id="agentGate">
+                    <option value="high">high</option>
+                    <option value="medium" selected>medium</option>
+                    <option value="low">low</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="agentGoal">任务目标（可选）</label>
+                <input id="agentGoal" type="text" placeholder="留空则按目标风格自动生成目标" />
+              </div>
+
+              <div class="field">
+                <label for="agentText">粘贴一章原文</label>
+                <textarea id="agentText" rows="13">雨下了一整夜。陈默站在楼下，抬头看着六楼的窗户，灯还亮着。他掏出手机看了一眼时间，凌晨两点十三分。这个点，她早就应该睡了。可是灯还亮着。他把手插进口袋，慢慢走进楼道。楼里很黑，声控灯坏了三天，一直没有人来修。</textarea>
+              </div>
+
+              <details class="advanced">
+                <summary>约束与运行参数</summary>
+                <div class="field-group">
+                  <div class="field">
+                    <label for="agentMinRatio">字数比下限</label>
+                    <input id="agentMinRatio" type="number" min="0.1" max="5" step="0.05" placeholder="按模式默认" />
+                  </div>
+                  <div class="field">
+                    <label for="agentMaxRatio">字数比上限</label>
+                    <input id="agentMaxRatio" type="number" min="0.1" max="8" step="0.05" placeholder="按模式默认" />
+                  </div>
+                  <div class="field">
+                    <label for="agentMaxRepairs">最多修复次数</label>
+                    <input id="agentMaxRepairs" type="number" min="0" max="5" value="2" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="agentEntities">必须保留的名词（逗号分隔）</label>
+                  <input id="agentEntities" type="text" placeholder="例如：陈默，六楼，手机，声控灯" />
+                </div>
+                <div class="field">
+                  <label for="agentForbidden">禁止新增的套话（逗号分隔）</label>
+                  <input id="agentForbidden" type="text" placeholder="留空使用系统默认禁用词" />
+                </div>
+                <div class="field">
+                  <label for="agentTopK">风格检索条数</label>
+                  <input id="agentTopK" type="number" min="1" max="8" value="3" />
+                </div>
+                <label class="agent-check">
+                  <input id="agentAutoApprove" type="checkbox" />
+                  自动批准（跳过人工审批，仅演示用）
+                </label>
+              </details>
+
+              <button type="submit" id="agentRunBtn" class="btn primary btn-block">运行 Agent <span class="btn-arrow">→</span></button>
+              <p class="muted small">运行会写入运行记录与时间线；门禁失败会先定向修复，最多 2 次。</p>
+            </form>
+
+            <div class="card result-card agent-result-card">
+              <div class="card-head">
+                <div>
+                  <div class="section-index">TRACE &amp; APPROVAL</div>
+                  <h2>运行时间线</h2>
+                  <p id="agentMeta" class="muted">尚未启动运行</p>
+                </div>
+                <div class="head-actions">
+                  <span id="agentStatusBadge" class="status-pill idle">未运行</span>
+                  <button type="button" id="agentDownloadBtn" class="btn ghost small-btn" disabled>下载润色稿</button>
+                </div>
+              </div>
+
+              <div id="agentApprovalBar" class="agent-approval-bar" hidden>
+                <div class="agent-approval-copy">
+                  <strong>等待人工审批</strong>
+                  <p id="agentApprovalText" class="muted small"></p>
+                </div>
+                <div class="field">
+                  <label for="agentFeedback">退回理由（可选）</label>
+                  <input id="agentFeedback" type="text" placeholder="填写退回理由后，Agent 会据此定向修复" />
+                </div>
+                <div class="agent-approval-actions">
+                  <button type="button" id="agentApproveBtn" class="btn primary">批准并定稿</button>
+                  <button type="button" id="agentRejectBtn" class="btn ghost danger">退回并修复</button>
+                </div>
+              </div>
+
+              <div class="agent-section">
+                <h3>执行时间线</h3>
+                <div id="agentTimeline" class="agent-timeline">
+                  <div class="empty-state small">启动一次运行后，这里会显示每一步的计划、工具调用、门禁与审批记录。</div>
+                </div>
+              </div>
+
+              <div id="agentValidationSection" class="agent-section" hidden>
+                <h3>门禁结果</h3>
+                <div id="agentValidation" class="agent-validation"></div>
+              </div>
+
+              <div id="agentEvidenceSection" class="agent-section" hidden>
+                <h3>参考片段（只作节奏与手法参考）</h3>
+                <div id="agentEvidence" class="agent-evidence"></div>
+              </div>
+
+              <div id="agentDiffSection" class="agent-section" hidden>
+                <h3>原文 → 润色稿（句级对比）</h3>
+                <div class="agent-diff-legend">
+                  <span class="diff-key removed">删除</span>
+                  <span class="diff-key added">新增 / 改写</span>
+                  <span class="diff-key same">保留</span>
+                </div>
+                <div id="agentDiff" class="agent-diff"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <aside id="inspire-panel" class="inspire-panel" hidden aria-label="剧情灵感面板">
+    <div class="inspire-head">
+      <div>
+        <div class="section-index">BRANCH IDEAS</div>
+        <h2>多分支剧情灵感</h2>
+        <p class="muted small">三条完全不同的续写方向，点击即可采用。</p>
+      </div>
+      <button type="button" id="inspireCloseBtn" class="btn ghost small-btn">关闭 ✕</button>
+    </div>
+    <div id="inspireCards" class="inspire-cards">
+      <div class="empty-state">生成后会显示 A / B / C 三个灵感卡片。</div>
+    </div>
+  </aside>
+  <div id="inspireScrim" class="inspire-scrim" hidden></div>
+
+  <section id="fusionEditorOverlay" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="fusionEditorTitle">
+      <div class="card-head">
+        <div>
+          <div class="section-index">FUSION</div>
+          <h2 id="fusionEditorTitle">修改本段融合权重</h2>
+          <p class="muted small">勾选至少两个风格，权重总和会自动保持 100%。</p>
+        </div>
+        <button type="button" id="closeFusionEditorBtn" class="btn ghost small-btn">关闭</button>
+      </div>
+      <div id="fusionEditorPicker" class="style-picker"></div>
+      <div id="fusionEditorWeights" class="weights-panel" hidden>
+        <div class="card-head compact">
+          <div>
+            <h3>权重分配</h3>
+            <p class="muted small">拖动滑块后，其余风格自动补齐。</p>
+          </div>
+          <strong id="fusionEditorTotal" class="badge">100%</strong>
+        </div>
+        <div id="fusionEditorSliders" class="weight-sliders"></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="confirmFusionEditorBtn" class="btn primary">确认</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="appModalOverlay" class="modal-overlay" hidden>
+    <div class="modal-card app-modal-card" role="dialog" aria-modal="true" aria-labelledby="appModalTitle">
+      <div class="card-head compact">
+        <div>
+          <div class="section-index" id="appModalEyebrow">CONFIRM</div>
+          <h2 id="appModalTitle">请确认</h2>
+        </div>
+      </div>
+      <p id="appModalMessage" class="modal-message" hidden></p>
+      <div class="field" id="appModalField" hidden>
+        <label for="appModalInput" id="appModalLabel">新名称</label>
+        <input id="appModalInput" type="text" autocomplete="off" />
+        <p id="appModalHint" class="muted small" hidden></p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="appModalCancelBtn" class="btn ghost">取消</button>
+        <button type="button" id="appModalConfirmBtn" class="btn primary">确认</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+</body>
+</html>

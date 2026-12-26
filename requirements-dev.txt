@@ -1,0 +1,9 @@
+# 仅 CI / 本地测试需要，不包含 torch、sentence-transformers 等重型依赖
+pytest>=8.0.0
+ruff>=0.6.0
+
+psycopg2-binary>=2.9.9
+pgvector>=0.2.5
+python-dotenv>=1.0.0
+numpy>=1.24.0
+jieba>=0.42.1

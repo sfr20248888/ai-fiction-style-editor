@@ -1,0 +1,62 @@
+# 环境变量与密钥
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyd
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# IDE / 编辑器
+.idea/
+.vscode/
+
+# 运行时产物
+*.log
+*.tmp
+.screenshots/
+
+# 本地数据库与备份
+*.db-journal
+*.sqlite3
+backup/
+
+# 语料与电子书原文：含未过版权保护期的作品，体积大，不进仓库
+raw_corpus/
+xiaoshuo/
+测试.txt
+*.epub
+*.mobi
+*.azw3
+
+# 语料快照与入库记录（都是原文副本，几 MB 起）
+corpus_backup_*.json
+ingest_snapshot_*.json
+
+# 运行时数据与模型产物
+history_data/
+core_assets/*.db
+core_assets/*.jsonl
+core_assets/*.pkl
+
+# 评测产物（逐任务输出、盲评表、报告页）；评测任务定义 jsonl 要保留
+eval/output/
+eval/review*.html
+eval/blind_*.csv
+eval/blind_*.json
+
+# Agent 运行产物（含用户原文与生成稿，仅本地留存）
+agent/output/
+
+# 待移走的整理归档（语料、旧评测输出、论文文档与笔记）
+归档_待移动/

@@ -1,0 +1,17 @@
+.git
+.env
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+core_assets/
+eval/output/
+*.txt
+!requirements.txt
+*.doc
+*.docx
+corpus_backup_*.json
+ingest_snapshot_*.json
+归档_待移动/
