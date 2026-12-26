@@ -157,7 +157,40 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 
 > 安全提示：`/api/v1/*` 已启用 API Key 鉴权（`Authorization: Bearer <key>` 或 `X-API-Key`）；记忆库、风格库、分类器训练等管理接口仍无内置鉴权，请仅监听 `127.0.0.1`；确需局域网访问时请在前置反向代理上做鉴权。
 
-### 5. 训练分类器（可选）
+### 5. Docker Compose 部署（从 GitHub 克隆后直接部署）
+
+1. 复制环境变量模板并填写必填项：
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   Windows 可用 `copy .env.example .env`。至少填写 `DEEPSEEK_API_KEY`、`NOVEL_DB_PASSWORD`、`AGENT_API_KEYS`。
+
+2. 构建并启动数据库、API、Worker：
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   首次启动时若本地没有 BGE 向量模型缓存，会自动下载 `BAAI/bge-small-zh-v1.5` 到 `hf_cache` 卷（默认走 `HF_ENDPOINT=https://hf-mirror.com`）；已有缓存会自动离线加载。完全离线环境请在 `.env` 设置 `NOVEL_HF_OFFLINE=1` 并确保模型已缓存。数据库端口映射在本机 `5433`（容器内仍用 `db:5432`）。
+
+3. 检查服务：
+
+   ```bash
+   curl http://127.0.0.1:8000/api/health
+   ```
+
+   返回 `{"status":"ok", ...}` 即可，全新数据库的 `style_count` 为 `0` 属于正常。
+
+4. 首次初始化风格库与分类器（全新环境没有语料和分类器文件）：
+
+   - 系统在没有任何分类器文件时不会报错，会自动降级为「按用户选择的风格润色」。
+   - 打开 <http://127.0.0.1:8000> →「风格扩充」→ 选择「创建新风格」，填写风格名与参考范文，上传该风格 TXT，筛选后勾选入库。至少创建 2 个风格、每个风格至少 2 条语料。
+   - 到「风格库管理」点击「重新训练分类器」，训练完成后会生成 `core_assets/style_classifier_ensemble.pkl` 并热加载。
+   - 如果已有现成模型文件，也可以把 `style_classifier_ensemble.pkl` 放进 `core_assets/` 后重启 api；但风格语料仍需按上面的方式导入，或自行迁移已有 PostgreSQL 数据。
+
+### 6. 训练分类器（可选）
 
 风格库至少有两个风格、每个风格 ≥2 条语料时可训练：
 
@@ -167,7 +200,7 @@ python train_ensemble.py
 
 也可直接在 Web 端「风格库管理」点击「重新训练分类器」，训练完成后引擎自动热加载集成模型。
 
-### 6. 测试与 CI
+### 7. 测试与 CI
 
 最小测试覆盖三块：检索 RRF 融合与证据截断、质量门禁规则、run 生命周期（队列/事件/租约/checkpoint/审批/取消/运行时恢复）。
 

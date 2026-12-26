@@ -7,9 +7,20 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-# 强制离线模式，防止网络问题
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
-os.environ["HF_HUB_OFFLINE"] = "1"
+def _hf_model_is_cached(model_name="BAAI/bge-small-zh-v1.5"):
+    """检查本地 HF 缓存里是否已有该模型，避免每次启动都联网校验。"""
+    cache_root = Path(os.getenv("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    return (cache_root / "hub" / ("models--" + model_name.replace("/", "--"))).exists()
+
+
+# 模型缓存存在时自动离线加载；没有缓存则允许首次启动联网下载（新部署机器用）。
+# 也可通过 NOVEL_HF_OFFLINE=1/0 强制开关。
+_hf_offline_env = str(os.getenv("NOVEL_HF_OFFLINE", "")).strip().lower()
+if _hf_offline_env in {"1", "true", "yes", "on"} or (
+    _hf_offline_env not in {"0", "false", "no", "off"} and _hf_model_is_cached()
+):
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["HF_HUB_OFFLINE"] = "1"
 
 import json
 import random
@@ -93,7 +104,15 @@ class PolishingEngine:
                     candidates.append((path.stat().st_mtime, kind, path))
 
             if not candidates:
-                raise FileNotFoundError("未找到任何可用分类器文件")
+                # 新部署 / 空库时没有分类器文件：降级为「按用户选择的风格润色」，
+                # 不再阻止服务启动；上传语料并训练后调用 reload_classifier 即可恢复自动建议。
+                logger.warning("未找到分类器文件，先按用户选择的风格运行；上传语料后可重新训练")
+                self.style_clf = None
+                self.tfidf_model = None
+                self.struct_scaler = None
+                self.classifier_kind = "none"
+                self.classifier_path = None
+                return
 
             _, kind, path = max(candidates, key=lambda item: item[0])
 
@@ -214,6 +233,8 @@ class PolishingEngine:
 
     def predict_paragraph_style(self, text):
         """预测段落风格，自动兼容集成模型与旧版单视角模型。"""
+        if getattr(self, "classifier_kind", "none") == "none" or getattr(self, "style_clf", None) is None:
+            return "通用", 0.0
         with self._data_lock:
             is_ensemble = getattr(self, "classifier_kind", "legacy") == "ensemble"
 
@@ -658,6 +679,8 @@ class PolishingEngine:
 
     def _target_style_probability(self, text, target_style):
         """计算指定文本属于目标风格的概率。"""
+        if getattr(self, "classifier_kind", "none") == "none" or getattr(self, "style_clf", None) is None:
+            return 0.0
         with self._data_lock:
             is_ensemble = getattr(self, "classifier_kind", "legacy") == "ensemble"
 
