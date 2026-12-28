@@ -12,11 +12,9 @@
 系统提供两种形态，共用同一套代码：
 
 - **本地完整版**：单人本机使用，Docker Compose 一条命令启动，不需要注册登录，数据保存在本机 PostgreSQL。
-- **在线演示版**（`DEMO_MODE=1`）：公开访问，访客自带 DeepSeek Key（只存浏览器、不落库、不写日志），只开放小段润色与只读演示数据，适合放在简历里让面试官直接点开体验。
+- **在线演示版**（`DEMO_MODE=1`）：受限访问，访客自带 DeepSeek Key（只存浏览器、不落库、不写日志），只开放小段润色与只读演示数据，用于展示核心润色流程。
 
-> **在线演示**：部署到云服务器后把地址填在这里（部署步骤见 [在线演示版部署](#在线演示版部署)；演示地址只放简历，不公开推广）。
-
-![在线演示页](docs/screenshots/demo-home.png)
+![界面预览](docs/screenshots/demo-home.png)
 
 ![演示润色结果：检索证据、质量门禁、重试与 Token](docs/screenshots/demo-result.png)
 
@@ -257,7 +255,7 @@ python scripts/quickstart.py --open
 - 默认限额：每 IP 每日 20 次、单次最多 500 字 / 10 段、并发 2；可通过环境变量调整。
 - 内置公版演示风格：《三国演义》《西游记》、鲁迅、萧红，共 48 条文段 + 4 张文风卡，以及只读演示作品《渡口》。
 - 可选访问码 `DEMO_ACCESS_CODE`；页面带 `noindex,nofollow`，`robots.txt` 禁止抓取。
-- 演示地址只放在简历等场景，不公开推广；安全边界依靠受限接口、只读数据和限额，而不是隐藏地址。
+- 安全边界依靠受限接口、只读数据和限额，而不是隐藏地址。
 
 ### 部署步骤
 
@@ -303,7 +301,7 @@ python scripts/quickstart.py --open
 
    反向代理设置 `X-Forwarded-For` 时，在 `.env.demo` 里把 `DEMO_TRUST_PROXY=1`，限额才能按真实访客 IP 计算。
 
-5. 把 HTTPS 地址填到 README 顶部的「在线演示」位置。
+5. 演示地址按需自行保存，不需要写进公开 README。
 
 更详细的部署与排查说明见 [docs/DEPLOY_DEMO.md](docs/DEPLOY_DEMO.md)。
 
