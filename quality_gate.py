@@ -28,7 +28,7 @@ def resolve_gate_thresholds(quality_gate, polish_mode, source_length):
         elif polish_mode == "expand":
             length = 4.0 if is_short else 1.8
         else:
-            length = 1.5
+            length = 1.7
     else:
         similarity = {"normal": 0.7, "condense": 0.5, "expand": 0.6}.get(polish_mode, 0.7)
         if polish_mode == "condense":

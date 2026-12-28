@@ -6,6 +6,20 @@
 import json
 import os
 
+_DEEPSEEK_KEY_PLACEHOLDERS = {
+    "your_deepseek_api_key_here",
+    "sk-xxxxxxxxxxxxxxxx",
+    "change-me",
+}
+
+
+def normalize_deepseek_key(value: str = "") -> str:
+    """把空值和 .env 模板占位符统一视为「未配置」，避免误以为已配置 Key。"""
+    key = str(value or "").strip()
+    if not key or key.lower() in _DEEPSEEK_KEY_PLACEHOLDERS:
+        return ""
+    return key
+
 
 def _read_price(name: str) -> float:
     raw = os.getenv(name, "")
@@ -71,6 +85,12 @@ def _read_style_thresholds(name: str) -> dict:
 
 STYLE_RETRIEVAL_MIN_RELEVANCE = _read_style_thresholds("NOVEL_RETRIEVAL_MIN_RELEVANCE_BY_STYLE")
 
+# 检索模式：style = 文风优先（默认）；hybrid = 旧的向量+关键词混合检索，留作对比
+RETRIEVAL_MODE = str(os.getenv("NOVEL_RETRIEVAL_MODE", "style") or "style").strip().lower()
+
+# 记忆库检索最低语义相似度；命中人名/设定词时不受这个门槛限制
+MEMORY_MIN_RELEVANCE = float(os.getenv("NOVEL_MEMORY_MIN_RELEVANCE", "0.35"))
+
 
 def get_retrieval_min_relevance(style: str, override=None) -> float:
     """显式传入的 min_relevance 优先；否则查风格专属阈值，再回退到全局默认。"""
@@ -92,14 +112,30 @@ def _read_int(name: str, default: int) -> int:
         return default
 
 
+# 单风格每段注入的风格参考条数（默认 4 条；可在 .env 用 NOVEL_STYLE_REFERENCE_K 调整）
+STYLE_REFERENCE_K = max(1, min(_read_int("NOVEL_STYLE_REFERENCE_K", 4), 8))
+# 多风格融合时每段注入的参考总条数（默认 7 条）
+STYLE_MULTI_REFERENCE_K = max(2, min(_read_int("NOVEL_STYLE_MULTI_REFERENCE_K", 7), 12))
+
+
+def get_style_reference_k(default: int = STYLE_REFERENCE_K) -> int:
+    return max(1, min(int(default or 4), 8))
+
+
+def get_multi_style_reference_k(default: int = STYLE_MULTI_REFERENCE_K) -> int:
+    return max(2, min(int(default or 7), 12))
+
+
 # 阶段 B 接口保护：/api/v1/runs 每分钟最多创建多少个任务（按用户；0 表示不限）
 AGENT_RATE_LIMIT_PER_MINUTE = _read_int("AGENT_RATE_LIMIT_PER_MINUTE", 30)
-# 每日 Token 上限（0 表示不限）；待执行任务按单任务 budget_tokens 预留
-AGENT_DAILY_TOKEN_CAP = _read_int("AGENT_DAILY_TOKEN_CAP", 300000)
-AGENT_GLOBAL_DAILY_TOKEN_CAP = _read_int("AGENT_GLOBAL_DAILY_TOKEN_CAP", 3000000)
-# 每日成本上限（美元，0 表示不限）；未配置 Token 单价时成本按 0 计，由 Token 上限兜底
-AGENT_DAILY_COST_CAP_USD = _read_float("AGENT_DAILY_COST_CAP_USD", 5.0)
-AGENT_GLOBAL_DAILY_COST_CAP_USD = _read_float("AGENT_GLOBAL_DAILY_COST_CAP_USD", 50.0)
+# 每日 Token / 成本上限：默认 0（不限），不限制一天能润色多少段；
+# 只有在对外提供服务、需要成本兜底时才在 .env 里显式配置。
+AGENT_DAILY_TOKEN_CAP = _read_int("AGENT_DAILY_TOKEN_CAP", 0)
+AGENT_GLOBAL_DAILY_TOKEN_CAP = _read_int("AGENT_GLOBAL_DAILY_TOKEN_CAP", 0)
+AGENT_DAILY_COST_CAP_USD = _read_float("AGENT_DAILY_COST_CAP_USD", 0.0)
+AGENT_GLOBAL_DAILY_COST_CAP_USD = _read_float("AGENT_GLOBAL_DAILY_COST_CAP_USD", 0.0)
+# 单章 Token 上限：整章润色按每段 5000 预留，默认最多 80 段（80 × 5000 = 40 万）
+AGENT_CHAPTER_TOKEN_CAP = _read_int("AGENT_CHAPTER_TOKEN_CAP", 400000)
 
 
 def estimate_cost_usd(prompt_tokens, completion_tokens, cache_hit_tokens=0) -> float:

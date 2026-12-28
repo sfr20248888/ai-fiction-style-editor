@@ -85,3 +85,37 @@ def build_router(get_engine: Callable[[], Any]) -> APIRouter:
         )
 
     return router
+
+
+def build_web_router(get_engine: Callable[[], Any]) -> APIRouter:
+    """页面自用的章节工具接口：单人本地部署，不要求前端填写 API Key。"""
+    router = APIRouter(prefix="/api/web/chapter", tags=["web-chapter"])
+
+    @router.post("/rhythm")
+    def web_chapter_rhythm(payload: ChapterRhythmRequest) -> Dict[str, Any]:
+        return _call_chapter_tool(get_engine(), "inspect_chapter", text=payload.chapter_text)
+
+    @router.post("/analyze")
+    def web_chapter_analyze(payload: ChapterAnalyzeRequest) -> Dict[str, Any]:
+        return _call_chapter_tool(
+            get_engine(),
+            "route_chapter",
+            text=payload.text,
+            enabled_styles=payload.enabled_styles,
+            fallback_style=payload.fallback_style,
+            context_text=payload.context_text or "",
+            use_memory=bool(payload.use_memory),
+            memory_id=payload.memory_id,
+        )
+
+    @router.post("/inspire")
+    def web_chapter_inspire(payload: ChapterInspireRequest) -> Dict[str, Any]:
+        return _call_chapter_tool(
+            get_engine(),
+            "generate_inspirations",
+            context_text=payload.context_text,
+            memory_id=payload.memory_id,
+            style=payload.style or "通用",
+        )
+
+    return router

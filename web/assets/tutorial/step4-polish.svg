@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420" role="img" aria-label="整章润色界面示意">
+  <rect width="900" height="420" rx="14" fill="#f3f0e9"/>
+  <rect x="24" y="22" width="852" height="62" rx="12" fill="#fffdf8" stroke="#e3ddd1"/>
+  <text x="48" y="60" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="20" font-weight="700" fill="#1f2422">作品润色 · 整章润色</text>
+
+  <rect x="24" y="100" width="420" height="296" rx="12" fill="#fffdf8" stroke="#e3ddd1"/>
+  <text x="46" y="132" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#1f2422">01 输入章节</text>
+  <rect x="46" y="148" width="376" height="140" rx="9" fill="#f8f5ef" stroke="#e3ddd1"/>
+  <rect x="62" y="166" width="330" height="11" rx="5" fill="#e9e4d9"/>
+  <rect x="62" y="188" width="290" height="11" rx="5" fill="#e9e4d9"/>
+  <rect x="62" y="210" width="320" height="11" rx="5" fill="#e9e4d9"/>
+  <rect x="62" y="232" width="240" height="11" rx="5" fill="#e9e4d9"/>
+  <rect x="46" y="304" width="190" height="34" rx="9" fill="#345a52"/>
+  <text x="76" y="326" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" fill="#ffffff">分析段落与路由</text>
+  <text x="252" y="326" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" fill="#6d726c">先切分段落并预测风格</text>
+
+  <rect x="464" y="100" width="412" height="296" rx="12" fill="#fffdf8" stroke="#e3ddd1"/>
+  <text x="486" y="132" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#1f2422">02 确认与润色</text>
+  <rect x="486" y="148" width="368" height="76" rx="9" fill="#f8f5ef" stroke="#e3ddd1"/>
+  <text x="500" y="172" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" fill="#6d726c">原文</text>
+  <rect x="500" y="184" width="320" height="10" rx="5" fill="#e9e4d9"/>
+  <rect x="500" y="202" width="260" height="10" rx="5" fill="#e9e4d9"/>
+  <rect x="486" y="236" width="368" height="76" rx="9" fill="#eef4f1" stroke="#cfe0d8"/>
+  <text x="500" y="260" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" fill="#345a52">润色结果（可直接修改）</text>
+  <rect x="500" y="272" width="320" height="10" rx="5" fill="#cfe0d8"/>
+  <rect x="500" y="290" width="280" height="10" rx="5" fill="#cfe0d8"/>
+  <rect x="486" y="330" width="150" height="34" rx="9" fill="#345a52"/>
+  <text x="506" y="352" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" fill="#ffffff">确认并开始润色</text>
+  <text x="650" y="352" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11.5" fill="#6d726c">完成后可保存章节</text>
+</svg>

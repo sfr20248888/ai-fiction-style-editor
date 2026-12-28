@@ -22,16 +22,22 @@ if _hf_offline_env in {"1", "true", "yes", "on"} or (
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
 
+import hashlib
 import json
 import random
 import jieba
 import numpy as np
-import joblib
 import requests
-from scipy import sparse
-from sentence_transformers import SentenceTransformer
 
-from config import RETRIEVAL_MIN_RELEVANCE, estimate_cost_usd, get_retrieval_min_relevance
+from config import (
+    MEMORY_MIN_RELEVANCE,
+    RETRIEVAL_MIN_RELEVANCE,
+    RETRIEVAL_MODE,
+    estimate_cost_usd,
+    get_multi_style_reference_k,
+    get_retrieval_min_relevance,
+    get_style_reference_k,
+)
 from database import (
     add_memory_items as db_add_memory_items,
     create_memory as db_create_memory,
@@ -41,19 +47,46 @@ from database import (
     get_all_records as db_get_all_records,
     get_memory_list as db_get_memory_list,
     get_memory_record as db_get_memory_record,
+    get_style_card as db_get_style_card,
+    get_work_memory_profile as db_get_work_memory_profile,
+    list_memory_chapters_for_export as db_list_memory_chapters_for_export,
+    save_work_memory_profile as db_save_work_memory_profile,
+    get_style_embeddings as db_get_style_embeddings,
+    get_style_keywords as db_get_style_keywords,
     get_styles as db_get_styles,
     log_llm_usage as db_log_llm_usage,
     memory_dense_search as db_memory_dense_search,
+    memory_search_candidates as db_memory_search_candidates,
+    save_style_card as db_save_style_card,
+    save_style_keywords as db_save_style_keywords,
     update_llm_usage_metadata as db_update_llm_usage_metadata,
 )
 from library_manager import encode_texts_batched, extract_style_portrait
-from models import MultiViewStackingClassifier, extract_structural_features
 from quality_gate import evaluate_gate_reasons, resolve_gate_thresholds
 from retrieval_utils import (
     MEMORY_EXCERPT_MAX_CHARS,
     RRF_K,
     clip_excerpt,
     fuse_rrf_rows,
+    is_system_panel,
+)
+import style_card_store
+from work_memory import build_memory_prompt, build_profile
+from style_retrieval import (
+    STYLE_CARD_PROMPT_VERSION,
+    allocate_style_quotas,
+    build_style_card_prompt,
+    build_style_profile,
+    describe_style_profile,
+    detect_scene,
+    extract_entities,
+    feature_profile_similarity,
+    score_style_candidates,
+    select_style_candidates,
+    select_style_exemplars,
+    shingle_hashes,
+    shingle_jaccard,
+    text_features,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -87,13 +120,22 @@ logger = logging.getLogger(__name__)
 class PolishingEngine:
     def __init__(self, api_key):
         self.api_key = api_key
+        # 演示模式使用浅拷贝的只读引擎：不写用量日志、不写风格卡/关键词缓存
+        self.persist_usage = True
+        self.read_only = False
         self._data_lock = threading.RLock()
+        self._style_keywords_locks: Dict[str, threading.Lock] = {}
+        from sentence_transformers import SentenceTransformer
+
         self.model_embed = SentenceTransformer('BAAI/bge-small-zh-v1.5')
         self._load_shared_assets()
         self._load_classifier()
 
     def _load_classifier(self):
         """加载最新训练的分类器；集成模型采用拆分加载后重新组装。"""
+        import joblib
+        from models import MultiViewStackingClassifier
+
         with self._data_lock:
             candidates = []
             for kind, path in (
@@ -157,6 +199,10 @@ class PolishingEngine:
             self._style_keywords_cache = {}
             # 语料片段的向量缓存：相关性过滤时同一片段不必每段重算一次
             self._excerpt_vector_cache = {}
+            # 文风画像缓存：每个风格的质心、文风特征与预计算片段信息
+            self._style_profile_cache = {}
+            # 文风说明书缓存：按风格缓存大模型总结的写法要求
+            self._style_card_cache = {}
 
     def get_memory_list(self):
         return db_get_memory_list()
@@ -174,7 +220,7 @@ class PolishingEngine:
             raise ValueError(f"未找到记忆库：{mem_id}")
         return db_delete_memory(mem_id)
 
-    def add_novel_memory(self, mem_id, texts):
+    def add_novel_memory(self, mem_id, texts, chapter_id=None):
         """向指定记忆库追加文本，并把 BGE 向量写入 PostgreSQL。"""
         texts = [str(text).strip() for text in (texts or []) if str(text).strip()]
         if not texts:
@@ -183,19 +229,150 @@ class PolishingEngine:
             raise ValueError(f"未找到记忆库：{mem_id}")
 
         vectors = encode_texts_batched(self.model_embed, texts, batch_size=50)
-        return db_add_memory_items(mem_id, texts, vectors)
+        return db_add_memory_items(mem_id, texts, vectors, chapter_id=chapter_id)
+
+    def refresh_work_memory(self, mem_id):
+        """根据已保存章节重建作品结构化记忆，并保留用户补充的字段。"""
+        if not mem_id:
+            return None
+        existing = db_get_work_memory_profile(mem_id) or {}
+        chapters = db_list_memory_chapters_for_export(mem_id)
+        manual = {
+            "notes": existing.get("notes") or "",
+            "manual_characters": existing.get("manual_characters") or [],
+            "manual_places": existing.get("manual_places") or [],
+            "manual_relationships": existing.get("manual_relationships") or [],
+        }
+        profile = build_profile(chapters, manual=manual)
+        if getattr(self, "read_only", False):
+            return profile
+        return db_save_work_memory_profile(mem_id, profile)
+
+    def get_work_memory(self, mem_id, refresh_if_missing=True):
+        if not mem_id:
+            return None
+        profile = db_get_work_memory_profile(mem_id)
+        if profile is None and refresh_if_missing:
+            profile = self.refresh_work_memory(mem_id)
+        return profile
+
+    def build_work_memory_prompt(self, mem_id, query_text=""):
+        """生成注入润色提示词的【作品记忆】块。"""
+        try:
+            profile = self.get_work_memory(mem_id, refresh_if_missing=True)
+        except Exception as error:  # noqa: BLE001 记忆读取失败不阻塞润色
+            logger.warning("读取作品记忆失败（%s）：%s", mem_id, error)
+            return ""
+        return build_memory_prompt(profile, query_text=query_text)
 
     def retrieve_novel_memory(self, mem_id, query, k=2):
-        """检索指定记忆库，并同时返回该库的 last_context。"""
+        """检索指定记忆库：人名/设定词命中优先 + 最近章节优先 + 语义补充。"""
         record = db_get_memory_record(mem_id)
         if not record:
             return {"memories": [], "last_context": ""}
+        last_context = record.get("last_context", "")
+        query_text = str(query or "").strip()
+        if not query_text:
+            return {"memories": [], "last_context": last_context}
 
-        query_vec = self.model_embed.encode([query], normalize_embeddings=True).astype('float32')
-        results = db_memory_dense_search(mem_id, query_vec, k=k)
+        query_vec = self.model_embed.encode([query_text], normalize_embeddings=True).astype("float32")
+        entities = set(extract_entities(query_text))
+        # 精确人名/地名优先：把作品记忆里出现、且当前段确实提到的人物/地点加入关键词
+        try:
+            profile = db_get_work_memory_profile(mem_id) or {}
+            known_terms = [item.get("name") for item in (profile.get("characters") or [])]
+            known_terms += [item.get("name") for item in (profile.get("places") or [])]
+            known_terms += list(profile.get("manual_characters") or [])
+            known_terms += list(profile.get("manual_places") or [])
+            for term in known_terms:
+                if term and str(term) in query_text:
+                    entities.add(str(term))
+        except Exception:  # noqa: BLE001 结构化记忆不可用时退回词性实体
+            pass
+        entities = sorted(entities)
+        try:
+            candidates = db_memory_search_candidates(
+                mem_id,
+                query_vec,
+                keywords=entities,
+                dense_limit=max(20, int(k) * 8),
+                keyword_limit=max(20, int(k) * 8),
+                recent_limit=max(8, int(k) * 4),
+            )
+        except Exception as error:  # noqa: BLE001 数据库异常时退回旧语义检索
+            logger.warning("记忆库混合检索失败，退回语义检索：%s", error)
+            candidates = [{"excerpt": text} for text in db_memory_dense_search(mem_id, query_vec, k=k)]
+        if not candidates:
+            return {"memories": [], "last_context": last_context}
+
+        chapter_values = [int(item.get("chapter_id") or 0) for item in candidates]
+        max_chapter = max(chapter_values) if chapter_values else 0
+        scored = []
+        for item in candidates:
+            excerpt = str(item.get("excerpt") or "").strip()
+            if not excerpt:
+                continue
+            distance = item.get("distance")
+            similarity = 0.0 if distance is None else self._similarity_from_l2_distance(float(distance))
+            entity_hits = sum(1 for entity in entities if entity in excerpt)
+            entity_score = min(1.0, entity_hits / max(len(entities), 1)) if entities else 0.0
+            chapter = int(item.get("chapter_id") or 0)
+            recency = 0.85 ** max(max_chapter - chapter, 0) if max_chapter else 1.0
+            if entities:
+                score = 0.55 * similarity + 0.30 * entity_score + 0.15 * recency
+            else:
+                score = 0.75 * similarity + 0.25 * recency
+            if entity_hits == 0 and similarity < MEMORY_MIN_RELEVANCE:
+                continue
+            scored.append({
+                "id": item.get("id"),
+                "chapter_id": item.get("chapter_id"),
+                "excerpt": excerpt,
+                "similarity": round(similarity, 4),
+                "entity_hits": entity_hits,
+                "score": round(score, 4),
+                "shingles": shingle_hashes(excerpt),
+            })
+        if not scored:
+            return {"memories": [], "last_context": last_context}
+
+        scored.sort(key=lambda item: (item["score"], item["similarity"]), reverse=True)
+        selected = []
+        selected_shingles = []
+        used_chapters = set()
+        overflow = []
+        for item in scored:
+            if len(selected) >= int(k):
+                break
+            if any(shingle_jaccard(item["shingles"], existing) >= 0.8 for existing in selected_shingles):
+                continue
+            if item.get("chapter_id") in used_chapters:
+                overflow.append(item)
+                continue
+            selected.append(item)
+            selected_shingles.append(item["shingles"])
+            used_chapters.add(item.get("chapter_id"))
+        if len(selected) < int(k):
+            for item in overflow:
+                if len(selected) >= int(k):
+                    break
+                if any(shingle_jaccard(item["shingles"], existing) >= 0.8 for existing in selected_shingles):
+                    continue
+                selected.append(item)
+                selected_shingles.append(item["shingles"])
+
         return {
-            "memories": results,
-            "last_context": record.get('last_context', ''),
+            "memories": [item["excerpt"] for item in selected],
+            "last_context": last_context,
+            "details": [
+                {
+                    "chapter_id": item.get("chapter_id"),
+                    "similarity": item["similarity"],
+                    "entity_hits": item["entity_hits"],
+                    "score": item["score"],
+                }
+                for item in selected
+            ],
         }
 
     def reload_classifier(self):
@@ -214,22 +391,61 @@ class PolishingEngine:
         return db_get_styles()
 
     def get_style_keywords(self, style, top_n=8):
-        """获取风格算法标签，用于 Prompt 元数据注入。"""
+        """获取风格算法标签，用于 Prompt 元数据注入。
+
+        结果按「风格 + 语料指纹」持久化到数据库，同一风格只算一次；
+        同一风格的并发首次调用共用一把锁，避免 3 个线程各算一遍把首次等待放大 3 倍。
+        """
+        style = str(style or "").strip()
+        if not style:
+            return []
         with self._data_lock:
             cached = self._style_keywords_cache.get(style)
-            if cached:
-                return cached[:top_n]
+        if cached is not None:
+            return cached[:top_n]
+
+        with self._data_lock:
             texts = [
                 record.get('excerpt', '')
                 for record in self.library_records
                 if record.get('style_tag') == style
             ]
+            lock = self._style_keywords_locks.setdefault(style, threading.Lock())
+        if not texts:
+            return []
 
-        portrait = extract_style_portrait(texts, style, llm_summarize=None)
-        tags = portrait.get('tags', [])
-        with self._data_lock:
-            self._style_keywords_cache[style] = tags
-        return tags[:top_n]
+        digest = hashlib.md5()
+        for text in sorted(texts):
+            digest.update(text.encode("utf-8"))
+        source_hash = digest.hexdigest()
+
+        with lock:
+            with self._data_lock:
+                cached = self._style_keywords_cache.get(style)
+            if cached is not None:
+                return cached[:top_n]
+
+            tags = None
+            try:
+                stored = db_get_style_keywords(style)
+            except Exception as error:  # noqa: BLE001 缓存读不到就现算
+                logger.warning("读取风格关键词缓存失败：%s", error)
+                stored = None
+            if stored and stored.get("source_hash") == source_hash:
+                tags = list(stored.get("keywords") or [])
+
+            if tags is None:
+                portrait = extract_style_portrait(texts, style, llm_summarize=None)
+                tags = portrait.get('tags', [])
+                if not getattr(self, "read_only", False):
+                    try:
+                        db_save_style_keywords(style, tags, source_hash)
+                    except Exception as error:  # noqa: BLE001 保存失败不影响本次返回
+                        logger.warning("保存风格关键词缓存失败：%s", error)
+
+            with self._data_lock:
+                self._style_keywords_cache[style] = tags
+            return tags[:top_n]
 
     def predict_paragraph_style(self, text):
         """预测段落风格，自动兼容集成模型与旧版单视角模型。"""
@@ -239,6 +455,9 @@ class PolishingEngine:
             is_ensemble = getattr(self, "classifier_kind", "legacy") == "ensemble"
 
             if is_ensemble:
+                from scipy import sparse
+                from models import extract_structural_features
+
                 semantic_vec = self.model_embed.encode(
                     [text], normalize_embeddings=True
                 ).astype("float32")
@@ -270,6 +489,42 @@ class PolishingEngine:
         if confidence < 0.35:
             return "通用", confidence
         return predicted_style, confidence
+
+    def predict_paragraph_styles(self, texts):
+        """批量预测段落风格（整章分析用，向量一次编码，避免几百段逐段编码超时）。"""
+        items = [str(text or "") for text in (texts or [])]
+        if not items:
+            return []
+        if getattr(self, "classifier_kind", "none") == "none" or getattr(self, "style_clf", None) is None:
+            return [("通用", 0.0) for _ in items]
+        with self._data_lock:
+            is_ensemble = getattr(self, "classifier_kind", "legacy") == "ensemble"
+            if is_ensemble:
+                from scipy import sparse
+                from models import extract_structural_features
+
+                semantic_vec = self.model_embed.encode(items, normalize_embeddings=True).astype("float32")
+                tfidf_vec = self.tfidf_model.transform(items)
+                struct_vec = self.struct_scaler.transform(extract_structural_features(items))
+                vocab_struct_vec = sparse.hstack(
+                    [tfidf_vec, sparse.csr_matrix(struct_vec)],
+                    format="csr",
+                )
+                probs = self.style_clf.predict_proba((semantic_vec, vocab_struct_vec))
+                classes = getattr(self.style_clf, "classes_", self.style_clf.meta_clf.classes_)
+            else:
+                vectors = self.model_embed.encode(items)
+                probs = self.style_clf.predict_proba(vectors)
+                classes = self.style_clf.classes_
+        results = []
+        for row in probs:
+            max_idx = int(np.argmax(row))
+            confidence = float(row[max_idx])
+            if confidence < 0.35:
+                results.append(("通用", confidence))
+            else:
+                results.append((str(classes[max_idx]), confidence))
+        return results
 
     def analyze_chapter_rhythm(self, text, trace_id=None):
         """扫描整章文本，生成节奏体检报告。"""
@@ -455,14 +710,460 @@ class PolishingEngine:
                 kept.append({**item, "similarity": actual})
         return kept
 
+    def get_retrieval_mode(self) -> str:
+        """返回当前检索模式：style（文风优先）或 hybrid（旧混合检索）。"""
+        mode = str(RETRIEVAL_MODE or "style").strip().lower()
+        return "hybrid" if mode == "hybrid" else "style"
+
+    def _get_style_profile(self, target_style):
+        """构建并缓存某个风格的文风画像：质心、文风特征和预计算片段信息。"""
+        style = str(target_style or "").strip()
+        if not style:
+            return None
+        with self._data_lock:
+            if style in self._style_profile_cache:
+                return self._style_profile_cache[style]
+            records = [
+                record for record in self.library_records
+                if record.get("style_tag") == style and str(record.get("excerpt") or "").strip()
+            ]
+            if not records:
+                self._style_profile_cache[style] = None
+                return None
+
+            texts = [str(record.get("excerpt") or "").strip() for record in records]
+            stored_vectors = {}
+            try:
+                stored_vectors = db_get_style_embeddings(style)
+            except Exception as error:  # noqa: BLE001 数据库取不到向量时回退到现场编码
+                logger.warning("读取风格向量失败，回退现场编码：%s", error)
+
+            missing_texts = []
+            for record, text in zip(records, texts):
+                vector = stored_vectors.get(record.get("id"))
+                if vector is not None:
+                    self._excerpt_vector_cache[text] = np.asarray(vector, dtype="float32").reshape(-1)
+                elif text not in self._excerpt_vector_cache:
+                    missing_texts.append(text)
+            if missing_texts:
+                unique_missing = list(dict.fromkeys(missing_texts))
+                vectors = encode_texts_batched(self.model_embed, unique_missing)
+                for text, vector in zip(unique_missing, vectors):
+                    self._excerpt_vector_cache[text] = np.asarray(vector, dtype="float32").reshape(-1)
+
+            entries = []
+            matrix = []
+            for record, text in zip(records, texts):
+                vector = self._excerpt_vector_cache[text]
+                features = text_features(text)
+                entries.append({
+                    "id": record.get("id"),
+                    "text": text,
+                    "source": record.get("source_file") or record.get("source") or "未知来源",
+                    "vector": vector,
+                    "features": features,
+                    "scene": detect_scene(text, features),
+                })
+                matrix.append(vector)
+
+            matrix_array = np.vstack(matrix).astype("float32")
+            centroid = matrix_array.mean(axis=0)
+            norm = float(np.linalg.norm(centroid))
+            if norm <= 0:
+                self._style_profile_cache[style] = None
+                return None
+            centroid = (centroid / norm).astype("float32")
+            profile_features = build_style_profile(texts)
+            for index, entry in enumerate(entries):
+                entry["vector"] = matrix_array[index]
+                entry["feature_fit"] = feature_profile_similarity(entry["features"], profile_features)
+            digest = hashlib.md5()
+            for text in sorted(texts):
+                digest.update(text.encode("utf-8"))
+            profile = {
+                "entries": entries,
+                "matrix": matrix_array,
+                "centroid": centroid,
+                "features": profile_features,
+                "source_hash": digest.hexdigest(),
+            }
+            self._style_profile_cache[style] = profile
+            return profile
+
+    def _style_profile_description(self, style):
+        profile = self._get_style_profile(style)
+        if not profile:
+            return ""
+        return describe_style_profile(profile.get("features") or {})
+
+    def _generate_style_card(self, style, profile):
+        exemplars = select_style_exemplars(profile["entries"], profile["centroid"], limit=8)
+        if not exemplars:
+            return ""
+        prompt = build_style_card_prompt(style, profile.get("features") or {}, exemplars)
+        try:
+            content = self.call_deepseek(
+                prompt,
+                temperature=0.3,
+                task_type="style_card",
+                metadata={"style": style, "stage": "style_card"},
+            )
+        except DeepSeekError as error:
+            logger.warning("生成文风说明书失败（%s）：%s", style, error)
+            return ""
+        content = str(content or "").strip()
+        # 防止样例人名、地名被写进文风卡后在润色时被模型照搬；
+        # 跳过风格名本身（如「修仙」常被分词误判成人名）和已有占位词。
+        style_tokens = {
+            token for token in re.split(r"[·+＋\s/|、]+", str(style or "")) if len(token) >= 2
+        }
+        entities = sorted(
+            (
+                entity
+                for entity in extract_entities("".join(exemplars))
+                if len(entity) >= 2 and entity not in style_tokens and entity not in {"某人", "某地"}
+            ),
+            key=len,
+            reverse=True,
+        )
+        for entity in entities:
+            content = content.replace(entity, "某人")
+        return content[:2000]
+
+    def _current_style_card_hash(self, style):
+        profile = self._get_style_profile(style)
+        if not profile:
+            return ""
+        return f"{profile.get('source_hash') or ''}:{STYLE_CARD_PROMPT_VERSION}"
+
+    def _cache_style_card(self, style, current_hash, content):
+        with self._data_lock:
+            self._style_card_cache[style] = {
+                "source_hash": current_hash,
+                "content": content,
+            }
+
+    def _merge_style_card_with_edits(self, style, new_card, edits):
+        """把用户之前对旧风格卡的修改合并进新卡；冲突项不硬合并。"""
+        if not edits:
+            return new_card, []
+        new_sections = {item["title"]: item["body"] for item in style_card_store.parse_card_sections(new_card)}
+        fallback_specs = [
+            {
+                "edit_id": edit.get("id"),
+                "reason": "自动判断不可用，已按冲突处理，请人工确认",
+                "new_card_text": new_sections.get(edit.get("section"), ""),
+            }
+            for edit in edits
+        ]
+        edits_payload = [
+            {
+                "edit_id": edit.get("id"),
+                "section": edit.get("section"),
+                "before": edit.get("before"),
+                "after": edit.get("after"),
+            }
+            for edit in edits
+        ]
+        prompt = f"""你是文风卡合并助手。系统根据风格库重新生成了【{style}】的新文风卡，但用户之前对旧文风卡做过一些修改。请逐条判断旧修改与新卡是否冲突：
+- 不冲突：把旧修改自然合并进新卡对应位置，保留新卡其余内容；旧修改的原文要尽量原样保留，方便核对。
+- 冲突：新卡与旧修改在同一处给出明显不同或矛盾的要求，不要强行合并，保持新卡该处不变，并列入 conflicts。
+- 不要新增新卡和旧修改都没有的内容，不要删除新卡里的其他维度。
+
+【新文风卡】
+{new_card}
+
+【用户旧修改列表（JSON）】
+{json.dumps(edits_payload, ensure_ascii=False)}
+
+只输出 JSON，不要解释、不要 Markdown 代码块：
+{{"merged_card": "合并后的完整新卡", "conflicts": [{{"edit_id": "对应的edit_id", "reason": "冲突原因"}}]}}
+要求：merged_card 保留新卡的全部固定标题；不冲突的修改必须体现在 merged_card 里。"""
+        try:
+            raw = self.call_deepseek(
+                prompt,
+                temperature=0.2,
+                task_type="style_card_merge",
+                metadata={"style": style, "stage": "style_card_merge"},
+            )
+            data = self._parse_json_object(raw)
+        except Exception as error:  # noqa: BLE001 模型不可用时按冲突处理，避免丢修改
+            logger.warning("合并风格卡修改失败（%s）：%s", style, error)
+            return new_card, fallback_specs
+        if not isinstance(data, dict):
+            return new_card, fallback_specs
+        merged = str(data.get("merged_card") or "").strip()
+        if not merged or len(style_card_store.parse_card_sections(merged)) < 3:
+            return new_card, fallback_specs
+        conflict_map = {}
+        for item in data.get("conflicts") or []:
+            if not isinstance(item, dict):
+                continue
+            edit_id = item.get("edit_id") or item.get("id")
+            if edit_id:
+                conflict_map[edit_id] = str(item.get("reason") or "与新卡冲突")
+        specs = []
+        for edit in edits:
+            edit_id = edit.get("id")
+            after = str(edit.get("after") or "").strip()
+            if edit_id not in conflict_map and after and after not in merged:
+                conflict_map[edit_id] = "合并结果未保留这条修改"
+            if edit_id in conflict_map:
+                specs.append({
+                    "edit_id": edit_id,
+                    "reason": conflict_map[edit_id],
+                    "new_card_text": new_sections.get(edit.get("section"), ""),
+                })
+        return merged, specs
+
+    @staticmethod
+    def _parse_json_object(raw):
+        text = str(raw or "").strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            return json.loads(text[start:end + 1])
+        except ValueError:
+            return None
+
+    def style_card_state(self, style):
+        """返回风格卡当前状态：内容、是否过期、待确认冲突、修改历史。"""
+        current_hash = self._current_style_card_hash(style)
+        try:
+            stored = db_get_style_card(style)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("读取风格卡失败：%s", error)
+            stored = None
+        content = str((stored or {}).get("content") or "")
+        stored_hash = str((stored or {}).get("source_hash") or "")
+        stale = (not content) or (style_card_store.base_source_hash(stored_hash) != current_hash)
+        return {
+            "style": style,
+            "content": content,
+            "exists": bool(content),
+            "stale": bool(stale),
+            "updated_at": (stored or {}).get("updated_at"),
+            "pending_conflicts": style_card_store.pending_conflicts(style),
+            "active_edit_count": len(style_card_store.active_edits(style)),
+            "edits": style_card_store.history(style),
+        }
+
+    def _store_style_card(self, style, current_hash, content, source_hash):
+        self._cache_style_card(style, current_hash, content)
+        if getattr(self, "read_only", False):
+            return
+        try:
+            db_save_style_card(style, content, source_hash)
+        except Exception as error:  # noqa: BLE001 保存失败不影响本次返回
+            logger.warning("保存风格卡失败：%s", error)
+
+    def regenerate_style_card(self, style, allow_llm=True):
+        """按当前风格库重新生成风格卡，并自动合并用户旧修改。"""
+        profile = self._get_style_profile(style)
+        if not profile:
+            return {"status": "error", "message": "未找到该风格的语料，无法生成风格卡", "content": "", "conflicts": []}
+        current_hash = f"{profile.get('source_hash') or ''}:{STYLE_CARD_PROMPT_VERSION}"
+        pending = style_card_store.pending_conflicts(style)
+        if pending:
+            state = self.style_card_state(style)
+            return {
+                "status": "conflict_pending",
+                "message": "还有待确认的风格卡修改冲突，请先处理",
+                "content": state.get("content") or "",
+                "conflicts": pending,
+                "stale": state.get("stale", False),
+            }
+        if not allow_llm or not getattr(self, "api_key", None):
+            return {"status": "error", "message": "未配置大模型密钥，无法生成风格卡", "content": "", "conflicts": []}
+        new_card = self._generate_style_card(style, profile)
+        if not new_card:
+            return {"status": "error", "message": "生成风格卡失败，请稍后重试", "content": "", "conflicts": []}
+        edits = style_card_store.active_edits(style)
+        if edits:
+            merged, conflict_specs = self._merge_style_card_with_edits(style, new_card, edits)
+        else:
+            merged, conflict_specs = new_card, []
+        if conflict_specs:
+            conflicts = style_card_store.set_pending_conflicts(style, conflict_specs)
+            source_hash = f"pending:{current_hash}"
+            status = "conflict_pending"
+            message = "风格卡已更新，但有几处旧修改与新卡冲突，需要你确认后才能继续润色"
+        else:
+            conflicts = []
+            source_hash = f"manual:{current_hash}" if edits else current_hash
+            status = "ok"
+            message = "风格卡已更新"
+        self._store_style_card(style, current_hash, merged, source_hash)
+        return {
+            "status": status,
+            "message": message,
+            "content": merged,
+            "conflicts": conflicts,
+            "stale": False,
+            "source_hash": source_hash,
+        }
+
+    def save_style_card(self, style, content, source="user", reason=""):
+        """手动或助手保存风格卡，同时记录修改内容。"""
+        content = str(content or "").strip()
+        if not content:
+            raise ValueError("风格卡内容不能为空")
+        if len(content) > 6000:
+            raise ValueError("风格卡内容过长，请控制在 6000 字以内")
+        current_hash = self._current_style_card_hash(style)
+        if not current_hash:
+            raise ValueError("未找到该风格，无法保存风格卡")
+        try:
+            stored = db_get_style_card(style) or {}
+        except Exception:  # noqa: BLE001
+            stored = {}
+        before = str(stored.get("content") or "")
+        if before.strip() == content:
+            state = self.style_card_state(style)
+            state["status"] = "unchanged"
+            return state
+        style_card_store.clear_pending_conflicts(style)
+        style_card_store.record_edit(
+            style,
+            before,
+            content,
+            source=source,
+            reason=reason,
+            base_hash=current_hash,
+        )
+        source_hash = f"manual:{current_hash}"
+        self._store_style_card(style, current_hash, content, source_hash)
+        state = self.style_card_state(style)
+        state["status"] = "ok"
+        return state
+
+    def resolve_style_card_conflict(self, style, conflict_id, choice):
+        current_hash = self._current_style_card_hash(style)
+        if not current_hash:
+            raise ValueError("未找到该风格")
+        try:
+            stored = db_get_style_card(style) or {}
+        except Exception:  # noqa: BLE001
+            stored = {}
+        card_content = str(stored.get("content") or "")
+        result = style_card_store.resolve_conflict(style, card_content, conflict_id, choice)
+        if result is None:
+            raise ValueError("未找到这条待确认冲突，可能已经处理过了")
+        updated, remaining, resolved = result
+        source_hash = f"pending:{current_hash}" if remaining else f"manual:{current_hash}"
+        self._store_style_card(style, current_hash, updated, source_hash)
+        return {
+            "status": "ok",
+            "content": updated,
+            "remaining_conflicts": remaining,
+            "resolved": resolved,
+        }
+
+    def _get_style_card(self, style, allow_llm=True):
+        """读取或生成某个风格的结构化文风卡，只描述写法，不写剧情。"""
+        if getattr(self, "read_only", False):
+            allow_llm = False
+        profile = self._get_style_profile(style)
+        if not profile:
+            return ""
+        source_hash = f"{profile.get('source_hash') or ''}:{STYLE_CARD_PROMPT_VERSION}"
+        with self._data_lock:
+            cached = self._style_card_cache.get(style)
+        if cached and cached.get("source_hash") == source_hash:
+            return cached.get("content") or ""
+        try:
+            stored = db_get_style_card(style)
+        except Exception as error:  # noqa: BLE001 数据库不可用时继续尝试现场生成
+            logger.warning("读取文风说明书失败：%s", error)
+            stored = None
+        if stored and stored.get("content") and style_card_store.base_source_hash(stored.get("source_hash")) == source_hash:
+            self._cache_style_card(style, source_hash, stored["content"])
+            return stored["content"]
+        if not allow_llm or not getattr(self, "api_key", None):
+            return str((stored or {}).get("content") or "")
+        result = self.regenerate_style_card(style, allow_llm=True)
+        content = str(result.get("content") or "")
+        if content:
+            return content
+        return str((stored or {}).get("content") or "")
+
+    def get_style_profile_description(self, style):
+        """对外提供风格画像描述，供 Agent 运行时拼提示词。"""
+        return self._style_profile_description(style)
+
+    def get_style_card(self, style, allow_llm=True):
+        """对外提供文风说明书，供 Agent 运行时拼提示词。"""
+        return self._get_style_card(style, allow_llm=allow_llm)
+
+    def _retrieve_style_evidence(self, query, target_style, k=5, diversify=True):
+        """文风优先检索：同场景优先、按文风贴合度打分、防抄内容与去重限流。"""
+        profile = self._get_style_profile(target_style)
+        if not profile:
+            return []
+        scored = score_style_candidates(
+            query,
+            profile["entries"],
+            profile["centroid"],
+            profile["features"],
+            vectors=profile.get("matrix"),
+        )
+        if not scored:
+            return []
+        selected = select_style_candidates(
+            scored,
+            k=max(int(k), 1),
+            source_scene=detect_scene(query),
+            diversify=bool(diversify),
+            query=query,
+        )
+        return [
+            {
+                "chunk_id": f"style:{item.get('id')}",
+                "id": item.get("id"),
+                "source": "styles",
+                "style": target_style,
+                "text": item["text"],
+                "score": float(item.get("score") or 0.0),
+                "style_fit": float(item.get("style_fit") or 0.0),
+                "feature_fit": float(item.get("feature_fit") or 0.0),
+                "scene": item.get("scene"),
+                "scene_match": float(item.get("scene_match") or 0.0),
+                "source_book": item.get("source"),
+                "copy_overlap": float(item.get("copy_overlap") or 0.0),
+                "rrf_score": float(item.get("score") or 0.0),
+                "dense_rank": None,
+                "sparse_rank": None,
+            }
+            for item in selected
+        ]
+
     def retrieve_hybrid_evidence(self, query, target_style, k=5, top_max=50, diversify=True,
                                  min_relevance=None):
-        """PostgreSQL + pgvector 稠密检索 + 全文检索，按主键做 RRF 融合。
+        """按配置选择检索方式：默认文风优先，设 NOVEL_RETRIEVAL_MODE=hybrid 可回退旧逻辑。"""
+        if self.get_retrieval_mode() == "hybrid":
+            return self._retrieve_hybrid_evidence_legacy(
+                query,
+                target_style,
+                k=k,
+                top_max=top_max,
+                diversify=diversify,
+                min_relevance=min_relevance,
+            )
+        return self._retrieve_style_evidence(
+            query,
+            target_style,
+            k=k,
+            diversify=diversify,
+        )
 
-        返回证据字典列表，包含 chunk_id（style:{数据库id}）、原始片段、相似度、
-        RRF 分数以及稠密/全文两路各自的排名，供 Prompt 与 Agent 引用追溯。
-        min_relevance 用于过滤「风格对但内容跑题」的参考片段：None 走全局配置，<=0 关闭过滤。
-        """
+    def _retrieve_hybrid_evidence_legacy(self, query, target_style, k=5, top_max=50, diversify=True,
+                                         min_relevance=None):
+        """旧版 PostgreSQL 稠密检索 + 全文检索 + RRF 融合，保留用于 A/B 对比。"""
         search_limit = max(int(top_max), int(k), 1)
         query_text = f"为这个句子生成表示以用于检索相关文章：{query}"
         query_vec = self.model_embed.encode([query_text], normalize_embeddings=True).astype('float32')
@@ -554,13 +1255,7 @@ class PolishingEngine:
 
         total_weight = sum(weights.values())
         normalized = {style: weight / total_weight for style, weight in weights.items()}
-        quotas = {}
-        for style, weight in normalized.items():
-            quotas[style] = int(total_k * weight)
-        allocated = sum(quotas.values())
-        if allocated < total_k:
-            max_style = max(normalized, key=normalized.get)
-            quotas[max_style] += total_k - allocated
+        quotas = allocate_style_quotas(normalized, total_k)
 
         results = []
         for style, k in quotas.items():
@@ -609,7 +1304,7 @@ class PolishingEngine:
     def build_polish_mode_constraint(polish_mode):
         """根据润色模式生成第 4 条字数限制。"""
         mode_constraints = {
-            "expand": "4. 【字数限制】：请丰富感官细节与环境层次，字数一般不超过原文的1.5倍（原文不足60字时不超过3倍），严禁改变核心剧情、严禁新增原文没有的情节与比喻。",
+            "expand": "4. 【字数限制】：请丰富感官细节与环境层次，字数一般不超过原文的1.5倍（原文不足60字时不超过3倍）；允许按文风说明书使用夸张、吐槽、反讽等风格性修辞，但严禁改变核心剧情、新增原文没有的情节/人物关系/设定，严禁照搬样例的人名、地名与具体意象。",
             "condense": "4. 【字数限制】：请在保留核心动作和剧情的前提下，删减冗余修饰词，润色后的字数不得超过原文的80%。",
             "normal": "4. 【字数限制】：保持原意，字数与原文相近，不要过度扩写。",
         }
@@ -685,6 +1380,9 @@ class PolishingEngine:
             is_ensemble = getattr(self, "classifier_kind", "legacy") == "ensemble"
 
             if is_ensemble:
+                from scipy import sparse
+                from models import extract_structural_features
+
                 semantic_vec = self.model_embed.encode(
                     [text], normalize_embeddings=True
                 ).astype("float32")
@@ -787,6 +1485,12 @@ class PolishingEngine:
             features = self.get_style_keywords(style)
             if features:
                 feature_parts.append(f"【{style}】特征：{', '.join(features)}")
+            profile_description = self._style_profile_description(style)
+            if profile_description:
+                feature_parts.append(f"【{style}】{profile_description}")
+            style_card = self._get_style_card(style)
+            if style_card:
+                feature_parts.append(f"【{style}】文风说明书：{style_card}")
         feature_line = "\n".join(feature_parts)
         if feature_line:
             feature_line += "\n"
@@ -799,12 +1503,13 @@ class PolishingEngine:
         return f"""你是一个专业的小说润色助手。请对【当前文本】进行润色。
 当前文本被系统识别为复合风格：{style_desc}。{base_line}
 {feature_line}【严格限制】：
-1. 绝对禁止照抄参考片段中的具体人名、地名、专属名词（如“祖父”、“呼兰河”等）。
-2. 控制扩写幅度，严格遵守下方字数限制，严禁将短句扩写成独立的故事或段落。
-3. 只借鉴参考片段的“词句节奏”和“感官手法”，必须完全用自己的话重组。
+1. 上面的【文风样例】只是目标风格的写法示范，题材、人物、情节与当前文本不同是正常的；不要为了贴近样例而改剧情、换场景或新增人物。
+2. 绝对禁止照抄文风样例中的具体人名、地名、专有名词（如“祖父”、“呼兰河”等）和具体意象；只学写法，不学内容。
+3. 按风格需要可适度扩写，但严格遵守下方字数限制，不得将短句扩写成独立的故事或段落，不得新增情节、人物关系与设定。
+4. 只借鉴文风样例的句式、节奏、用词、标点和手法，可模仿其风格性修辞（夸张、吐槽、反讽、冷幽默等），但必须完全用自己的话重组；不得照搬样例的具体意象、人名、地名与情节。
 {self.build_polish_mode_constraint(polish_mode)}
 
-【参考片段】：
+【文风样例（只学写法，不学内容）】：
 {example_text}
 
 【当前文本原文】：
@@ -815,6 +1520,8 @@ class PolishingEngine:
 
     def _write_llm_usage(self, **fields) -> Optional[int]:
         """写入观测记录；失败只记一条警告，绝不影响主流程。"""
+        if not getattr(self, "persist_usage", True):
+            return None
         try:
             return db_log_llm_usage(**fields)
         except Exception as error:
@@ -831,7 +1538,8 @@ class PolishingEngine:
             logger.warning("llm_usage_logs 补写失败：%s", error)
 
     def call_deepseek(self, prompt_text, temperature=0.7, task_type="unknown",
-                      trace_id=None, metadata=None, usage_sink=None, system=None):
+                      trace_id=None, metadata=None, usage_sink=None, system=None,
+                      response_format=None):
         """调用大模型；temperature 由系统设置动态注入。
 
         - 429、5xx、网络异常、空返回与响应解析失败按指数退避重试（最多 3 次尝试，即重试 2 次）；
@@ -856,6 +1564,8 @@ class PolishingEngine:
             "temperature": safe_temperature,
             "max_tokens": DEEPSEEK_MAX_TOKENS,
         }
+        if response_format:
+            data["response_format"] = response_format
 
         base_metadata = dict(metadata or {})
         started_at = time.perf_counter()
@@ -1236,33 +1946,98 @@ C. 环境氛围烘托与过渡（侧重五感描写，渲染氛围，适合承�
             style, conf = self.predict_paragraph_style(para_text)
             final_style = style if style != "通用" else fallback_style
 
+        if is_system_panel(para_text):
+            return {
+                "idx": para_idx,
+                "original": para_text,
+                "style": final_style,
+                "confidence": conf,
+                "polished": para_text,
+                "error": "",
+                "style_weights": style_weights,
+                "fusion_mode": bool(style_weights),
+                "memory_id": memory_id,
+                "memory_context": [],
+                "used_context": False,
+                "used_memory": False,
+                "use_memory": False,
+                "polish_mode": polish_mode,
+                "auto_retried": False,
+                "retry_reasons": [],
+                "quality_metrics": {},
+                "usage": {},
+                "chapter_health_applied": False,
+                "quality_gate": quality_gate,
+                "temperature": temperature,
+                "system_role": system_role,
+                "previous_context_applied": False,
+                "reference_count": 0,
+                "reference_ids": [],
+                "skipped_system_panel": True,
+            }
+
+        style_card_used = False
+        style_reference_k = get_style_reference_k()
+        multi_reference_k = get_multi_style_reference_k()
         if style_weights:
             evidence_items = self.retrieve_multi_weighted_labeled_evidence(
-                para_text, style_weights, total_k=5, diversify=retrieval_diversify,
+                para_text, style_weights, total_k=multi_reference_k, diversify=retrieval_diversify,
                 min_relevance=retrieval_min_relevance,
             )
             style_desc = self.describe_style_weights(style_weights)
+            profile_parts = []
+            for style in style_weights:
+                description = self._style_profile_description(style)
+                if description:
+                    profile_parts.append(f"【{style}】{description}")
+                card = self._get_style_card(style)
+                if card:
+                    profile_parts.append(f"【{style}】文风说明书：{card}")
+                    style_card_used = True
             style_prompt = (
                 f"当前段落要求融合多种风格：{style_desc}。"
                 "请重点把握比例最大的主风格，并融入其他风格的特征。"
             )
+            if profile_parts:
+                style_prompt += "\n" + "\n".join(profile_parts)
+                style_prompt += "\n注意：按文风说明书还原风格，可适度使用其招牌修辞（夸张、吐槽、反讽等）与内心活动；不要堆砌口头禅或粗口，不要新增剧情、人物关系与设定，篇幅按字数区间控制。"
         else:
             evidence_items = self.retrieve_hybrid_evidence(
-                para_text, final_style, k=2, diversify=retrieval_diversify,
+                para_text, final_style, k=style_reference_k, diversify=retrieval_diversify,
                 min_relevance=retrieval_min_relevance,
             )
             style_prompt = f"当前段落的风格为：【{final_style}】。"
+            profile_description = self._style_profile_description(final_style)
+            if profile_description:
+                style_prompt += profile_description
+            card = self._get_style_card(final_style)
+            if card:
+                style_prompt += f"\n【{final_style}】文风说明书：{card}"
+                style_prompt += "\n注意：按文风说明书还原风格，可适度使用其招牌修辞（夸张、吐槽、反讽等）与内心活动；不要堆砌口头禅或粗口，不要新增剧情、人物关系与设定，篇幅按字数区间控制。"
+                style_card_used = True
 
         examples = [item["text"] for item in evidence_items]
         reference_ids = [item["chunk_id"] for item in evidence_items]
+        reference_details = [
+            {
+                "id": item.get("id"),
+                "style": item.get("style"),
+                "scene": item.get("scene"),
+                "score": item.get("score"),
+                "style_fit": item.get("style_fit"),
+                "copy_overlap": item.get("copy_overlap"),
+                "source_book": item.get("source_book"),
+            }
+            for item in evidence_items
+        ]
         ex_text = "\n".join(clip_excerpt(e) for e in examples)
         if ex_text:
-            reference_section = f"""【参考片段】：
+            reference_section = f"""【文风样例（只学写法，不学内容）】：
 {ex_text}
 
 """
         else:
-            reference_section = """【参考片段】：本次未检索到与当前段落足够相关的片段，请仅依据原文与风格要求润色，不要凭空添加情节、比喻或意象。
+            reference_section = """【文风样例】：当前风格库暂无可用的文风样例，请仅依据原文与风格要求润色，不要凭空添加情节、人物关系与设定。
 
 """
 
@@ -1286,14 +2061,19 @@ C. 环境氛围烘托与过渡（侧重五感描写，渲染氛围，适合承�
         if memory_texts:
             memory_text = "\n".join(clip_excerpt(item, MEMORY_EXCERPT_MAX_CHARS) for item in memory_texts)
             memory_section = f"【前文设定提取】：{memory_text}\n\n"
+        work_memory_section = ""
+        if use_memory and memory_id:
+            work_memory_text = self.build_work_memory_prompt(memory_id, query_text=para_text)
+            if work_memory_text:
+                work_memory_section = work_memory_text + "\n\n"
 
         previous_section = ""
         if previous_context:
-            previous_section = f"""【上文衔接（原文）】：
+            previous_section = f"""【上文参考（仅核对人物、场景与称谓）】：
 {previous_context}
 
 【衔接要求】：
-请在润色当前段落时，注意与前文的逻辑连贯。如果你觉得直接开头有些突兀，请在段首适当添加 1-2 个过渡词或承接短句（如“紧接着”、“这时”、“还未等他反应过来”等），让场景切换更自然。但不要重复前文内容，也不要破坏当前段落的【目标风格】。
+上文只用来核对人物、场景、称谓和叙述口吻，不要照抄或复述前文。不要为了衔接在段首添加“紧接着”“这时”“还未等他反应过来”等过渡词或承接句；直接按当前原文的开头润色，保持原文的信息和顺序。
 
 """
 
@@ -1304,24 +2084,30 @@ C. 环境氛围烘托与过渡（侧重五感描写，渲染氛围，适合承�
         para_prompt = f"""{role_section}{health_section}{previous_section}你是一个专业的小说润色助手。请对【当前段落】进行润色。
 {style_prompt}
 
-{context_section}{memory_section}【严格限制】：
-1. 绝对禁止照抄参考片段中的具体人名、地名、专属名词（如“祖父”、“呼兰河”等）。
-2. 控制扩写幅度，严格遵守下方字数限制，严禁将短句扩写成独立的故事或段落。
-3. 只借鉴参考片段的“词句节奏”，必须完全用自己的话重组；严禁新增原文没有的比喻、意象与修辞。
+{context_section}{memory_section}{work_memory_section}【严格限制】：
+1. 上面的【文风样例】只是目标风格的写法示范，题材、人物、情节与当前段落不同是正常的；不要为了贴近样例而改剧情、换场景或新增人物，也不要把样例里的情节写进来。
+2. 绝对禁止照抄文风样例中的具体人名、地名、专有名词（如“祖父”、“呼兰河”等）和具体意象；只学写法，不学内容。
+3. 按风格需要可适度扩写，但严格遵守下方字数限制，不得将短句扩写成独立的故事或段落，不得新增情节、人物关系与设定。
 {mode_constraint}
-5. 润色时务必遵循前情提要与前文设定的逻辑与人物设定，保持连贯。
-6. 原文中出现的人名、地名、器物名、店号、年代必须原样保留，不得替换为代词（他/她/那人）或近义词。
-7. 必须逐句重组句式与用词，让语言贴近目标风格；禁止只做同义替换、删虚词或改标点这类敷衍改写。但不得增加原文没有的信息、情节与描写。
+5. 只借鉴文风样例的句式、节奏、用词、标点和对话写法，必须完全用自己的话重组；允许按文风说明书使用夸张、比喻、吐槽、反讽等风格性修辞，但不得照搬样例的具体意象，不得新增情节与设定。
+6. 润色时务必遵循前情提要与前文设定的逻辑与人物设定，保持连贯。
+7. 原文中出现的人名、地名、器物名、店号、年代必须原样保留，不得替换为代词（他/她/那人）或近义词。
+8. 必须逐句重组句式与用词，让语言贴近目标风格；禁止只做同义替换、删虚词或改标点这类敷衍改写。不得增加原文没有的信息、情节与描写；风格性修辞与心理吐槽除外。
 
 {reference_section}【当前段落原文】：
 {para_text}
 
 要求：直接输出润色后的纯文本，不要任何解释。
 """
+        style_mode = self.get_retrieval_mode() == "style"
+        if style_mode:
+            retrieval_mode = "style_multi_weighted" if style_weights else "style_first"
+        else:
+            retrieval_mode = "multi_weighted" if style_weights else "hybrid_rrf"
         retrieval_metadata = {
-            "retrieval_mode": "multi_weighted" if style_weights else "hybrid_rrf",
-            "top_k": 5 if style_weights else 2,
-            "rrf_k": 60,
+            "retrieval_mode": retrieval_mode,
+            "top_k": multi_reference_k if style_weights else style_reference_k,
+            "rrf_k": 0 if style_mode else 60,
             "polish_mode": polish_mode,
             "quality_gate": quality_gate,
             "context_strategy": context_strategy,
@@ -1331,6 +2117,8 @@ C. 环境氛围烘托与过渡（侧重五感描写，渲染氛围，适合承�
             "has_previous_context": bool(previous_context),
             "reference_count": len(examples),
             "reference_ids": reference_ids,
+            "reference_details": reference_details,
+            "style_card_used": style_card_used,
             "retrieval_min_relevance": (
                 RETRIEVAL_MIN_RELEVANCE if retrieval_min_relevance is None
                 else float(retrieval_min_relevance)

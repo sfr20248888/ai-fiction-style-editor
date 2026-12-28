@@ -1,10 +1,48 @@
 """检索融合与证据展示的纯函数：不依赖数据库、模型，方便单元测试。"""
 
+import re
+
 # 检索融合与参考片段长度：古典语料片段约 400 字，原来只取前 80 字会丢掉大部分证据；
 # 这里放宽到 300 字（网文片段 90~135 字会完整保留），避免风格证据被腰斩。
 RRF_K = 60
 REFERENCE_EXCERPT_MAX_CHARS = 300
 MEMORY_EXCERPT_MAX_CHARS = 300
+SYSTEM_PANEL_RE = re.compile(r"^【[^】]{1,80}】$")
+SYSTEM_PANEL_OPTION_RE = re.compile(
+    r"^(?:选项|选择)[一二三四五六七八九十0-9A-Da-d]+[：:、.\s].{0,80}$"
+)
+SYSTEM_PANEL_FIELD_RE = re.compile(
+    r"^(?:任务|奖励|惩罚|提示|系统提示|系统)[：:！!].{0,80}$"
+)
+
+
+def _is_panel_line(line: str) -> bool:
+    return bool(
+        SYSTEM_PANEL_RE.match(line)
+        or SYSTEM_PANEL_OPTION_RE.match(line)
+        or SYSTEM_PANEL_FIELD_RE.match(line)
+    )
+
+
+def is_system_panel(text) -> bool:
+    """判断整段是否为系统提示/选项面板，这类段落应原样保留不参与润色。"""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return False
+    return all(_is_panel_line(line) for line in lines)
+
+
+def system_panel_lines(text) -> list:
+    """返回段落中属于系统提示/选项面板的行（用于混合段落保护与门禁核对）。"""
+    return [
+        line.strip()
+        for line in str(text or "").splitlines()
+        if line.strip() and _is_panel_line(line.strip())
+    ]
+
+
+def has_system_panel_line(text) -> bool:
+    return bool(system_panel_lines(text))
 
 
 def clip_excerpt(text, limit=REFERENCE_EXCERPT_MAX_CHARS):

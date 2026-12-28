@@ -37,5 +37,7 @@ jobs:
         run: pip install -r requirements-dev.txt
       - name: Lint
         run: ruff check .
+      - name: Check frontend JavaScript syntax
+        run: node --check web/app.js && node --check web/demo.js
       - name: Unit and lifecycle tests
         run: pytest -q tests

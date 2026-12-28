@@ -16,7 +16,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
-from config import get_retrieval_min_relevance
+from config import (
+    get_multi_style_reference_k,
+    get_retrieval_min_relevance,
+    get_style_reference_k,
+)
 from eval.metrics import check_constraints, normalize_text
 
 from .chapter import (
@@ -31,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 # 各润色模式的默认篇幅约束；任务/调用方显式传入的同名键优先。
 DEFAULT_RATIO_BY_MODE = {
-    "normal": (0.7, 1.5),
+    "normal": (0.7, 1.8),
     "condense": (0.3, 0.85),
     "expand": (1.0, 2.0),
 }
@@ -53,13 +57,13 @@ CREATIVITY_PRESETS = {
     "standard": {
         "label": "标准",
         "min_ratio": 1.05,
-        "max_ratio": 1.35,
+        "max_ratio": 1.50,
         "similarity_delta": 0.0,
     },
     "bold": {
         "label": "放开",
         "min_ratio": 1.20,
-        "max_ratio": 1.60,
+        "max_ratio": 1.80,
         "similarity_delta": -0.10,
     },
 }
@@ -67,15 +71,15 @@ CREATIVITY_PRESETS = {
 CREATIVITY_GUIDES = {
     "conservative": (
         "创作档位（保守）：基本不新增内容，只做措辞、句式与节奏调整；"
-        "不新增原文没有的细节、比喻或心理活动，字数尽量贴近原文。"
+        "不新增原文没有的情节与设定，字数尽量贴近原文。"
     ),
     "standard": (
-        "创作档位（标准）：允许小幅补充动作、环境、感官细节，让场景更清楚；"
-        "不得新增人物、关系、新设定或新情节，不堆砌比喻，字数按上方区间。"
+        "创作档位（标准）：允许按文风说明书使用夸张、吐槽、反讽等风格性修辞，并可小幅补充动作、环境、感官细节；"
+        "不得新增人物、关系、新设定或新情节，不堆砌粗口与口头禅，字数按上方区间。"
     ),
     "bold": (
-        "创作档位（放开）：允许适度添加比喻、意象、心理、感官与场景细节，文字可以更展开；"
-        "但核心情节、动作顺序、人物关系与必保实体不得改变，不得新增原文没有的人物或设定。"
+        "创作档位（放开）：允许适度使用比喻、意象、心理吐槽、感官与场景细节，文字可以更展开；"
+        "但核心情节、动作顺序、人物关系与必保实体不得改变，不得新增原文没有的人物或设定，不得照搬样例的具体意象。"
     ),
 }
 
@@ -138,15 +142,6 @@ class ToolRegistry:
         self._calls: Dict[str, int] = {}
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-tool")
         self.specs: Dict[str, ToolSpec] = {
-            "classify_style": ToolSpec(
-                name="classify_style",
-                description="用项目自带分类器判断文本风格，只作弱信号（留一书交叉验证约 40%）",
-                required_args=["text"],
-                timeout_s=30,
-                max_calls=1,
-                permission="read",
-                handler=self._classify_style,
-            ),
             "search_style": ToolSpec(
                 name="search_style",
                 description="按目标风格混合检索（稠密 + 全文 + RRF + 相关性过滤），返回可引用片段",
@@ -187,7 +182,7 @@ class ToolRegistry:
                 name="route_chapter",
                 description="整章切分与风格路由：按段调用分类器并给出建议风格与置信度",
                 required_args=["text", "enabled_styles", "fallback_style"],
-                timeout_s=60,
+                timeout_s=180,
                 max_calls=1,
                 permission="read",
                 handler=self._route_chapter,
@@ -249,48 +244,26 @@ class ToolRegistry:
 
     # ------------------------------------------------------------------ 工具实现
 
-    def _classify_style(self, text: str) -> ToolResult:
-        predicted, confidence = self.engine.predict_paragraph_style(text)
-        target = self.config.style
-        style_weights = dict(getattr(self.config, "style_weights", {}) or {})
-        target_probability = None
-        if target:
-            try:
-                target_probability = round(float(self.engine._target_style_probability(text, target)), 4)
-            except Exception as error:  # 分类器缺少目标风格时不影响主流程
-                logger.warning("目标风格概率计算失败：%s", error)
-        available = self.engine.get_all_styles()
-        return ToolResult(
-            ok=True,
-            data={
-                "predicted_style": predicted,
-                "confidence": round(float(confidence), 4),
-                "target_style": target,
-                "style_weights": style_weights if len(style_weights) >= 2 else None,
-                "target_probability": target_probability,
-                "agreement": bool(target) and predicted == target,
-                "target_in_library": target in available,
-                "available_styles": available,
-                "note": "分类器只作弱信号，不参与门禁判定",
-            },
-        )
-
     def _search_style(self, query: str, style: str, k: Optional[int] = None) -> ToolResult:
         k = int(k or self.config.top_k)
         weights = dict(getattr(self.config, "style_weights", {}) or {})
         is_fusion = len(weights) >= 2
         effective_min = get_retrieval_min_relevance(style, self.config.min_relevance)
+        style_mode = getattr(self.engine, "get_retrieval_mode", lambda: "style")() == "style"
         if is_fusion:
+            total_k = max(k, get_multi_style_reference_k())
             evidence_items = self.engine.retrieve_multi_weighted_labeled_evidence(
                 query,
                 weights,
-                total_k=max(k, 5),
+                total_k=total_k,
                 diversify=self.config.diversify,
                 min_relevance=self.config.min_relevance,
             )
-            retrieval_mode = "multi_weighted"
-            reason = "multi_weighted + relevance_filter"
+            k = total_k
+            retrieval_mode = "style_multi_weighted" if style_mode else "multi_weighted"
+            reason = "style_first + scene_match" if style_mode else "multi_weighted + relevance_filter"
         else:
+            k = max(k, get_style_reference_k())
             evidence_items = self.engine.retrieve_hybrid_evidence(
                 query,
                 style,
@@ -298,8 +271,8 @@ class ToolRegistry:
                 diversify=self.config.diversify,
                 min_relevance=self.config.min_relevance,
             )
-            retrieval_mode = "hybrid_rrf"
-            reason = "hybrid_rrf + relevance_filter"
+            retrieval_mode = "style_first" if style_mode else "hybrid_rrf"
+            reason = "style_first + scene_match" if style_mode else "hybrid_rrf + relevance_filter"
 
         if not evidence_items:
             return ToolResult(
@@ -335,7 +308,7 @@ class ToolRegistry:
                 "style": style,
                 "style_weights": weights if is_fusion else None,
                 "retrieval_mode": retrieval_mode,
-                "k": max(k, 5) if is_fusion else k,
+                "k": k,
                 "count": len(evidence),
                 "min_relevance": effective_min,
                 "diversify": self.config.diversify,
@@ -405,7 +378,7 @@ class ToolRegistry:
                 source=memory_id,
                 text=text,
                 score=score,
-                reason="memory_dense",
+                reason="memory_hybrid",
             )
             for text, score in zip(memories, scores)
         ]

@@ -139,6 +139,8 @@ class RunConfig:
     max_repairs: int = MAX_REPAIRS
     budget_tokens: int = 20000
     auto_approve: bool = False
+    style_review: bool = False
+    multi_agent: bool = False
     constraints: Dict[str, Any] = field(default_factory=dict)
 
     def normalize(self) -> "RunConfig":
@@ -157,6 +159,8 @@ class RunConfig:
         self.max_steps = max(3, min(int(self.max_steps or MAX_STEPS), 20))
         self.max_repairs = max(0, min(int(self.max_repairs), 5))
         self.budget_tokens = max(1000, int(self.budget_tokens or 20000))
+        self.style_review = bool(self.style_review)
+        self.multi_agent = bool(self.multi_agent)
         self.constraints = dict(self.constraints or {})
 
         raw_weights = self.style_weights if isinstance(self.style_weights, dict) else {}

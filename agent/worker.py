@@ -30,6 +30,7 @@ if str(BASE_DIR) not in sys.path:
 
 from agent.runtime import AgentRuntime  # noqa: E402
 from agent.state import RunConfig  # noqa: E402
+from config import normalize_deepseek_key  # noqa: E402
 from db import runs as runs_repo  # noqa: E402
 
 logger = logging.getLogger("agent.worker")
@@ -136,67 +137,85 @@ def run_loop(
     except Exception as error:
         logger.warning("启动恢复过期任务失败：%s", error)
 
-    workers = 1 if (once or max_runs > 0) else resolve_worker_concurrency(concurrency)
+    hb_stop = threading.Event()
 
-    if workers <= 1:
-        processed = 0
-        while not stop_event.is_set():
+    def _heartbeat_loop() -> None:
+        while not hb_stop.is_set():
             try:
-                did_work = run_once(engine_provider, worker_id, lease_seconds=lease_seconds)
+                runs_repo.heartbeat_worker(worker_id)
             except Exception as error:
-                logger.exception("领取/执行任务异常：%s", error)
-                did_work = False
-            if did_work:
-                processed += 1
-                if once or (max_runs > 0 and processed >= max_runs):
-                    break
-                continue
-            if once:
-                break
-            stop_event.wait(poll_interval)
-        return processed
+                logger.debug("worker 心跳写入失败：%s", error)
+            hb_stop.wait(5.0)
 
-    logger.info("worker 并发消费已启动：concurrency=%s", workers)
-    processed_total = 0
-    processed_lock = threading.Lock()
+    hb_thread = threading.Thread(
+        target=_heartbeat_loop, name=f"worker-heartbeat-{worker_id}", daemon=True
+    )
+    hb_thread.start()
 
-    def _consume(index: int) -> None:
-        nonlocal processed_total
-        thread_worker_id = f"{worker_id}-c{index + 1}"
-        while not stop_event.is_set():
-            try:
-                did_work = run_once(engine_provider, thread_worker_id, lease_seconds=lease_seconds)
-            except Exception as error:
-                logger.exception("领取/执行任务异常：%s", error)
-                did_work = False
-            if did_work:
-                with processed_lock:
-                    processed_total += 1
-                continue
-            stop_event.wait(poll_interval)
-
-    threads = [
-        threading.Thread(target=_consume, args=(index,), name=f"{worker_id}-c{index + 1}", daemon=True)
-        for index in range(workers)
-    ]
-    for thread in threads:
-        thread.start()
     try:
-        while any(thread.is_alive() for thread in threads):
-            for thread in threads:
-                thread.join(timeout=0.2)
-            if stop_event.is_set():
-                break
-    except KeyboardInterrupt:
-        stop_event.set()
-    finally:
-        stop_event.set()
-        deadline = time.time() + 3.0
+        workers = 1 if (once or max_runs > 0) else resolve_worker_concurrency(concurrency)
+
+        if workers <= 1:
+            processed = 0
+            while not stop_event.is_set():
+                try:
+                    did_work = run_once(engine_provider, worker_id, lease_seconds=lease_seconds)
+                except Exception as error:
+                    logger.exception("领取/执行任务异常：%s", error)
+                    did_work = False
+                if did_work:
+                    processed += 1
+                    if once or (max_runs > 0 and processed >= max_runs):
+                        break
+                    continue
+                if once:
+                    break
+                stop_event.wait(poll_interval)
+            return processed
+
+        logger.info("worker 并发消费已启动：concurrency=%s", workers)
+        processed_total = 0
+        processed_lock = threading.Lock()
+
+        def _consume(index: int) -> None:
+            nonlocal processed_total
+            thread_worker_id = f"{worker_id}-c{index + 1}"
+            while not stop_event.is_set():
+                try:
+                    did_work = run_once(engine_provider, thread_worker_id, lease_seconds=lease_seconds)
+                except Exception as error:
+                    logger.exception("领取/执行任务异常：%s", error)
+                    did_work = False
+                if did_work:
+                    with processed_lock:
+                        processed_total += 1
+                    continue
+                stop_event.wait(poll_interval)
+
+        threads = [
+            threading.Thread(target=_consume, args=(index,), name=f"{worker_id}-c{index + 1}", daemon=True)
+            for index in range(workers)
+        ]
         for thread in threads:
-            remaining = max(0.0, deadline - time.time())
-            if remaining > 0:
-                thread.join(timeout=remaining)
-    return processed_total
+            thread.start()
+        try:
+            while any(thread.is_alive() for thread in threads):
+                for thread in threads:
+                    thread.join(timeout=0.2)
+                if stop_event.is_set():
+                    break
+        except KeyboardInterrupt:
+            stop_event.set()
+        finally:
+            stop_event.set()
+            deadline = time.time() + 3.0
+            for thread in threads:
+                remaining = max(0.0, deadline - time.time())
+                if remaining > 0:
+                    thread.join(timeout=remaining)
+        return processed_total
+    finally:
+        hb_stop.set()
 
 
 def start_inline_worker(engine_provider: Callable[[], object]) -> bool:
@@ -248,19 +267,27 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    try:
+        from logging_utils import install_log_redaction
+
+        install_log_redaction()
+    except Exception:
+        pass
     from dotenv import load_dotenv
 
     load_dotenv(BASE_DIR / ".env")
     from engine import PolishingEngine
 
-    api_key = os.getenv("DEEPSEEK_API_KEY")
+    api_key = normalize_deepseek_key(os.getenv("DEEPSEEK_API_KEY"))
     if not api_key:
-        raise SystemExit("缺少 DEEPSEEK_API_KEY，无法启动 worker")
+        logger.warning("未配置 DEEPSEEK_API_KEY：worker 仍会启动，但暂时无法执行润色任务")
 
     engine_box: dict = {}
     engine_lock = threading.Lock()
 
     def engine_provider():
+        if not api_key:
+            raise RuntimeError("未配置 DEEPSEEK_API_KEY，无法润色；请在 .env 中填写后重启服务")
         with engine_lock:
             if "engine" not in engine_box:
                 engine_box["engine"] = PolishingEngine(api_key)

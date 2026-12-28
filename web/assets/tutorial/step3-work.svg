@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420" role="img" aria-label="新建作品界面示意">
+  <rect width="900" height="420" rx="14" fill="#f3f0e9"/>
+  <rect x="24" y="22" width="852" height="62" rx="12" fill="#fffdf8" stroke="#e3ddd1"/>
+  <text x="48" y="60" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="20" font-weight="700" fill="#1f2422">作品润色</text>
+  <rect x="742" y="38" width="110" height="30" rx="9" fill="#345a52"/>
+  <text x="768" y="58" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" fill="#ffffff">+ 新建</text>
+
+  <rect x="24" y="100" width="210" height="296" rx="12" fill="#fffdf8" stroke="#e3ddd1"/>
+  <text x="44" y="130" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#1f2422">我的作品</text>
+  <text x="44" y="150" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11.5" fill="#6d726c">1 部作品 · 0 章</text>
+  <rect x="40" y="168" width="178" height="54" rx="9" fill="#e8efec" stroke="#c9ddd5"/>
+  <text x="54" y="190" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" font-weight="600" fill="#26463f">我的第一本小说</text>
+  <text x="54" y="208" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" fill="#6d726c">12 条记忆片段</text>
+
+  <rect x="254" y="100" width="622" height="296" rx="12" fill="#fffdf8" stroke="#e3ddd1"/>
+  <text x="280" y="132" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#1f2422">新建作品</text>
+  <text x="280" y="154" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" fill="#6d726c">每部作品会单独保存章节和前文记忆。</text>
+
+  <text x="280" y="188" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12.5" fill="#1f2422">作品名称</text>
+  <rect x="280" y="198" width="572" height="36" rx="9" fill="#f8f5ef" stroke="#e3ddd1"/>
+  <text x="294" y="221" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12.5" fill="#6d726c">例如：我的修仙日常</text>
+
+  <text x="280" y="266" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12.5" fill="#1f2422">已写正文（可选）</text>
+  <rect x="280" y="276" width="572" height="44" rx="9" fill="#f8f5ef" stroke="#e3ddd1" stroke-dasharray="5 4"/>
+  <text x="296" y="303" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12.5" fill="#6d726c">选择已写正文 TXT 文件，系统会自动记住前文</text>
+
+  <rect x="280" y="342" width="120" height="34" rx="9" fill="#345a52"/>
+  <text x="310" y="364" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" fill="#ffffff">创建作品</text>
+</svg>

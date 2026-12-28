@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.demo.example
 
 # Python
 __pycache__/
@@ -20,6 +21,7 @@ env/
 # IDE / 编辑器
 .idea/
 .vscode/
+.trae/
 
 # 运行时产物
 *.log
@@ -44,16 +46,32 @@ corpus_backup_*.json
 ingest_snapshot_*.json
 
 # 运行时数据与模型产物
+data/*
+!data/.gitkeep
 history_data/
-core_assets/*.db
-core_assets/*.jsonl
-core_assets/*.pkl
+core_assets/*
+!core_assets/.gitkeep
+
+# 调试页与旧版前端：本地保留，不上传仓库
+web/debug.html
+web/legacy.*
+
+# 个人文档、工作记录与内部资料（不上传仓库）
+产品化上线清单.md
+交接文档_文风优化.md
+测评报告.md
+Agent项目技术路线图.md
+TODO.md
+CHANGELOG.md
 
 # 评测产物（逐任务输出、盲评表、报告页）；评测任务定义 jsonl 要保留
 eval/output/
 eval/review*.html
 eval/blind_*.csv
 eval/blind_*.json
+
+# 含个人作品名/本地容器信息的离线评测脚本，不上传仓库
+eval/real_chapter_trial.py
 
 # Agent 运行产物（含用户原文与生成稿，仅本地留存）
 agent/output/

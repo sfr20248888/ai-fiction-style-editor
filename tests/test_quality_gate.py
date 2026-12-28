@@ -4,7 +4,7 @@ from quality_gate import evaluate_gate_reasons, resolve_gate_thresholds
 
 
 def test_gate_thresholds_high_and_medium():
-    assert resolve_gate_thresholds("high", "normal", 100) == (0.85, 1.5)
+    assert resolve_gate_thresholds("high", "normal", 100) == (0.85, 1.7)
     assert resolve_gate_thresholds("high", "condense", 100) == (0.65, 0.9)
     assert resolve_gate_thresholds("high", "expand", 40) == (0.75, 4.0)
     assert resolve_gate_thresholds("high", "expand", 100) == (0.75, 1.8)
@@ -89,6 +89,20 @@ def test_near_copy_blocked_only_for_long_enough_source():
         "normal",
     )
     assert reasons == []
+
+
+def test_prompt_style_rhetoric_allowed_without_plot_change():
+    import engine as engine_module
+    from agent.tools import CREATIVITY_PRESETS, resolve_constraints
+
+    expand_rule = engine_module.PolishingEngine.build_polish_mode_constraint("expand")
+    assert "风格性修辞" in expand_rule
+    assert "严禁新增原文没有的情节与比喻" not in expand_rule
+
+    resolved = resolve_constraints("normal", "原文" * 50, None)
+    assert resolved["max_ratio"] == 1.8
+    assert CREATIVITY_PRESETS["standard"]["max_ratio"] == 1.5
+    assert CREATIVITY_PRESETS["bold"]["max_ratio"] == 1.8
 
 
 def test_passing_metrics_no_retry():

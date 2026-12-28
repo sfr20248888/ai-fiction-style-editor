@@ -7,8 +7,6 @@ import jieba
 import jieba.analyse
 import numpy as np
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-
 CJK_RE = re.compile(r'[\u4e00-\u9fff]')
 CONTROL_RE = re.compile(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]')
 HTML_RE = re.compile(r'<(script|style)[\s\S]*?</\1>|<[^>]+>', re.I)
@@ -44,6 +42,8 @@ STOPWORDS = {
 
 def split_text_for_lib(raw_text):
     """切分长文本"""
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=450, chunk_overlap=70,
         separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""]
@@ -375,10 +375,33 @@ def _parse_portrait_response(raw, candidates):
     return tags, summary[:160]
 
 
-def extract_style_portrait(texts, style_name, llm_summarize=None, top_n=30):
+# 风格关键词抽样上限：几百万字的风格库全量跑 TF-IDF + TextRank 要几分钟，
+# 首次润色会被卡住；按固定步长均匀抽到约 12 万字，提取出的高频词基本一致。
+PORTRAIT_SAMPLE_CHARS = 120000
+
+
+def _sample_portrait_texts(texts, max_chars=PORTRAIT_SAMPLE_CHARS):
+    """确定性均匀抽样：跨整库按步长取片段，直到接近字数上限。"""
+    total_chars = sum(len(str(text or "")) for text in texts)
+    if max_chars <= 0 or total_chars <= max_chars:
+        return [str(text or "") for text in texts]
+    stride = max(1, total_chars // max_chars)
+    picked = []
+    used = 0
+    for index in range(0, len(texts), stride):
+        if used >= max_chars:
+            break
+        text = str(texts[index] or "")
+        picked.append(text)
+        used += len(text)
+    return picked
+
+
+def extract_style_portrait(texts, style_name, llm_summarize=None, top_n=30, max_chars=PORTRAIT_SAMPLE_CHARS):
     """
     风格特征解释器：TF-IDF + TextRank 提取候选词，LLM 凝练标签与风格总结。
     llm_summarize 为可调用对象，接收 prompt 并返回模型文本；不传则只做算法提取。
+    max_chars 限制参与分词的总字数，避免大风格库首次调用等待过久。
     """
     if not texts:
         return {
@@ -391,7 +414,7 @@ def extract_style_portrait(texts, style_name, llm_summarize=None, top_n=30):
             "source": "empty",
         }
 
-    full_text = "".join(texts)
+    full_text = "".join(_sample_portrait_texts(texts, max_chars=max_chars))
     tfidf_words = _unique_keywords(
         jieba.analyse.extract_tags(
             full_text, topK=top_n * 3, withWeight=False, allowPOS=TFIDF_POS

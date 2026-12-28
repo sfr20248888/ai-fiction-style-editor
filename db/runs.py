@@ -91,6 +91,12 @@ _SCHEMA_STATEMENTS = (
         PRIMARY KEY (user_id, action, window_start)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_workers (
+        worker_id TEXT PRIMARY KEY,
+        last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_agent_events_run_seq ON agent_events (run_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs (status)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_idempotency ON agent_runs (idempotency_key)",
@@ -494,7 +500,8 @@ def take_approval(run_id: str) -> Optional[Dict[str, Any]]:
 def get_daily_usage(user_id: Optional[str] = None) -> Dict[str, Any]:
     """统计当天（数据库服务器本地日）的 Token / 成本占用。
 
-    - pending 任务按 config.budget_tokens 上限预留，避免多个并发任务同时穿透额度；
+    - 只有已开跑的任务（running）和停在审批的任务（waiting_human，尚未写入实际用量）
+      才按 config.budget_tokens 预留；排队中的任务还没调用模型，不提前占额度；
     - 已完成/失败任务按实际 token_in + token_out 与 cost_usd 统计。
     """
     ensure_agent_tables()
@@ -502,11 +509,11 @@ def get_daily_usage(user_id: Optional[str] = None) -> Dict[str, Any]:
         SELECT
             COALESCE(SUM(COALESCE(token_in, 0) + COALESCE(token_out, 0)), 0) AS actual_tokens,
             COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS actual_cost,
-            COALESCE(SUM(CASE WHEN status IN ('queued', 'running', 'waiting_human')
-                THEN GREATEST(COALESCE((config->>'budget_tokens')::int, 20000), 0)
+            COALESCE(SUM(CASE WHEN status IN ('running', 'waiting_human')
+                THEN GREATEST(COALESCE((config->>'budget_tokens')::int, 20000), 1000)
                 ELSE COALESCE(token_in, 0) + COALESCE(token_out, 0) END), 0) AS committed_tokens,
-            COALESCE(SUM(CASE WHEN status IN ('queued', 'running', 'waiting_human')
-                THEN GREATEST(COALESCE((config->>'budget_tokens')::int, 20000), 0)
+            COALESCE(SUM(CASE WHEN status IN ('running', 'waiting_human')
+                THEN GREATEST(COALESCE((config->>'budget_tokens')::int, 20000), 1000)
                 ELSE 0 END), 0) AS pending_tokens
         FROM agent_runs
         WHERE created_at >= date_trunc('day', now())
@@ -569,3 +576,28 @@ def get_queue_stats() -> Dict[str, int]:
             cursor.execute("SELECT status, COUNT(*) AS total FROM agent_runs GROUP BY status")
             rows = cursor.fetchall()
     return {str(row["status"]): int(row["total"]) for row in rows}
+
+
+def heartbeat_worker(worker_id: str) -> None:
+    """记录 worker 最近一次心跳，供健康检查判断 worker 是否在线。"""
+    ensure_agent_tables()
+    with _lock, _connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO agent_workers (worker_id, last_seen) VALUES (%s, now()) "
+                "ON CONFLICT (worker_id) DO UPDATE SET last_seen = now()",
+                (str(worker_id),),
+            )
+
+
+def count_active_workers(within_seconds: int = 30) -> int:
+    ensure_agent_tables()
+    with _connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT COUNT(*) AS total FROM agent_workers "
+                "WHERE last_seen > now() - (%s * INTERVAL '1 second')",
+                (max(1, int(within_seconds)),),
+            )
+            row = cursor.fetchone() or {}
+    return int(row.get("total") or 0)

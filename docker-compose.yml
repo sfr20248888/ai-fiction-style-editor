@@ -37,11 +37,13 @@ services:
     volumes:
       - hf_cache:/root/.cache/huggingface
       - ./core_assets:/app/core_assets
+      - ./data:/app/data
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      # 只绑定本机回环地址：局域网其他机器无法访问，避免管理接口裸奔
+      - "127.0.0.1:8000:8000"
 
   worker:
     build:
@@ -61,6 +63,7 @@ services:
     volumes:
       - hf_cache:/root/.cache/huggingface
       - ./core_assets:/app/core_assets
+      - ./data:/app/data
     depends_on:
       db:
         condition: service_healthy

@@ -38,10 +38,62 @@ from config import (
     DEEPSEEK_OUTPUT_PRICE_PER_M,
 )
 from db import runs as runs_repo
+from database import get_hidden_styles
+import style_card_store
 
 logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = {STATUS_SUCCEEDED, STATUS_FAILED, STATUS_CANCELLED, "approval_rejected"}
+
+
+def _style_names(style: str, style_weights: Optional[Dict[str, float]]) -> list:
+    names = []
+    for raw in [style, *(style_weights or {}).keys()]:
+        name = str(raw or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _ensure_styles_visible(style: str, style_weights: Optional[Dict[str, float]]) -> None:
+    hidden = get_hidden_styles()
+    for name in _style_names(style, style_weights):
+        if name in hidden:
+            raise HTTPException(
+                status_code=400,
+                detail=f"风格库【{name}】已停用，请先在风格库中恢复显示或换一个风格",
+            )
+
+
+def _ensure_style_cards_ready(get_engine: Callable[[], Any], style: str, style_weights: Optional[Dict[str, float]]) -> None:
+    """润色前检查风格卡：有待确认冲突直接拦截；卡片过期则先按新库更新并合并旧修改。"""
+    blocked = []
+    try:
+        engine = get_engine()
+    except Exception:  # noqa: BLE001
+        engine = None
+    for name in _style_names(style, style_weights):
+        conflicts = style_card_store.pending_conflicts(name)
+        if not conflicts and engine is not None:
+            try:
+                state = engine.style_card_state(name)
+                if state.get("stale") or not state.get("exists"):
+                    result = engine.regenerate_style_card(name)
+                    if result.get("status") == "conflict_pending":
+                        conflicts = result.get("conflicts") or style_card_store.pending_conflicts(name)
+            except Exception as error:  # noqa: BLE001 风格卡更新失败不阻塞旧流程
+                logger.warning("检查或更新风格卡失败（%s）：%s", name, error)
+        if conflicts:
+            blocked.append({"style": name, "conflicts": conflicts})
+    if blocked:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "style_card_conflict",
+                "message": "风格卡有待确认的修改冲突，请先处理后再润色",
+                "styles": blocked,
+            },
+        )
 
 
 class RunRequest(BaseModel):
@@ -69,8 +121,32 @@ class ApproveRequest(BaseModel):
 
 # ------------------------------------------------------------------ 鉴权 / 限流 / 额度
 
+_API_KEY_PLACEHOLDERS = {
+    "change-me",
+    "change_me",
+    "your-api-key",
+    "your_api_key_here",
+    "example",
+    "placeholder",
+}
+
+
+def _is_placeholder_api_key(key: str) -> bool:
+    lowered = str(key or "").strip().lower()
+    return (
+        not lowered
+        or lowered in _API_KEY_PLACEHOLDERS
+        or "change-me" in lowered
+        or lowered.startswith("your-")
+        or lowered.startswith("your_")
+    )
+
+
 def _load_api_keys() -> Dict[str, str]:
-    """解析 AGENT_API_KEYS：支持 "key" 或 "key:user" 逗号分隔；未配置返回空字典。"""
+    """解析 AGENT_API_KEYS：支持 "key" 或 "key:user" 逗号分隔；未配置返回空字典。
+
+    模板占位符（如 change-me:alice）视为未配置，避免用户忘记修改后把公开占位符当密钥。
+    """
     raw = str(os.getenv("AGENT_API_KEYS", "") or "").strip()
     keys: Dict[str, str] = {}
     for item in raw.split(","):
@@ -82,7 +158,7 @@ def _load_api_keys() -> Dict[str, str]:
             key, user = key.strip(), user.strip()
         else:
             key, user = item, "key-" + hashlib.sha256(item.encode("utf-8")).hexdigest()[:8]
-        if key:
+        if key and not _is_placeholder_api_key(key):
             keys[key] = user or ("key-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:8])
     return keys
 
@@ -206,6 +282,7 @@ def _options_to_config(payload: RunRequest) -> RunConfig:
         max_repairs=options.get("max_repairs", 2),
         budget_tokens=options.get("budget_tokens", 20000),
         auto_approve=bool(options.get("auto_approve", False)),
+        style_review=bool(options.get("style_review", False)),
         constraints=dict(payload.constraints or {}),
     ).normalize()
 
@@ -278,7 +355,13 @@ def build_router(get_engine: Callable[[], Any]) -> APIRouter:
     def health() -> Dict[str, Any]:
         try:
             stats = runs_repo.get_queue_stats()
-            return {"status": "ok", "database": "ok", "queue": stats}
+            active_workers = runs_repo.count_active_workers(30)
+            return {
+                "status": "ok",
+                "database": "ok",
+                "worker": {"ok": active_workers > 0, "active": active_workers},
+                "queue": stats,
+            }
         except Exception as error:
             return {"status": "degraded", "database": "error", "error": str(error), "queue": {}}
 
@@ -292,6 +375,8 @@ def build_router(get_engine: Callable[[], Any]) -> APIRouter:
                 return {"run_id": existing["id"], "status": existing["status"], "idempotent": True}
 
         rate = _enforce_rate_limit(response, user_id, "create_run")
+        _ensure_styles_visible(payload.style, payload.style_weights)
+        _ensure_style_cards_ready(get_engine, payload.style, payload.style_weights)
         config = _options_to_config(payload)
         quota_ok, snapshot, reasons = _check_quota(user_id, config.budget_tokens)
         if not quota_ok:
@@ -463,6 +548,129 @@ def build_router(get_engine: Callable[[], Any]) -> APIRouter:
             "approvals": state_data.get("approvals") or [],
             "usage": state_data.get("usage") or {},
             "config": state_data.get("config") or {},
+        }
+
+    return router
+
+
+def build_web_router(get_engine: Callable[[], Any]) -> APIRouter:
+    """页面自用的简化润色接口：单人本地部署，不要求前端填写 API Key。"""
+    router = APIRouter(prefix="/api/web", tags=["web"])
+
+    def _get_run_or_404(run_id: str) -> Dict[str, Any]:
+        try:
+            row = runs_repo.get_run(run_id)
+        except ValueError:
+            row = None
+        if not row:
+            raise HTTPException(status_code=404, detail=f"未知运行：{run_id}")
+        return row
+
+    @router.post("/polish", status_code=202)
+    def web_polish(payload: RunRequest) -> Dict[str, Any]:
+        if len(payload.source_text) > 30_000:
+            raise HTTPException(
+                status_code=413,
+                detail="单段文字超过 3 万字，请求过大；请先拆成多段再润色",
+            )
+        _ensure_styles_visible(payload.style, payload.style_weights)
+        _ensure_style_cards_ready(get_engine, payload.style, payload.style_weights)
+        config = _options_to_config(payload)
+        quota_ok, snapshot, reasons = _check_quota("web", config.budget_tokens)
+        if not quota_ok:
+            message = "今日 Token 或成本额度不足"
+            if not snapshot.get("pricing_configured"):
+                message += "（未配置 Token 单价时按 Token 上限判定成本）"
+            raise HTTPException(
+                status_code=429,
+                detail={"code": "quota_exceeded", "message": message, "reasons": reasons, "quota": snapshot},
+            )
+
+        run_id = new_run_id()
+        runs_repo.create_run(
+            run_id,
+            goal=config.goal or f"把这一章润色为{style_goal_label(config.style, config.style_weights)}",
+            config=config.to_dict(),
+            input_hash=text_digest(payload.source_text),
+            user_id="web",
+            project_id=payload.project_id,
+            idempotency_key=None,
+            status=STATUS_QUEUED,
+            source_text=payload.source_text,
+        )
+        runs_repo.append_event(run_id, "run.queued", {
+            "style": config.style,
+            "style_weights": config.style_weights,
+            "polish_mode": config.polish_mode,
+            "quality_gate": config.quality_gate,
+            "auto_approve": config.auto_approve,
+            "user_id": "web",
+        })
+        return {"run_id": run_id, "status": STATUS_QUEUED}
+
+    @router.get("/runs/{run_id}")
+    def web_run(run_id: str) -> Dict[str, Any]:
+        row = _get_run_or_404(run_id)
+        data = {
+            "run_id": row["id"],
+            "status": row["status"],
+            "goal": row["goal"],
+            "error_code": row.get("error_code"),
+            "error_message": row.get("error_message"),
+            "token_in": row.get("token_in"),
+            "token_out": row.get("token_out"),
+            "cost_usd": float(row.get("cost_usd") or 0),
+            "started_at": row.get("started_at"),
+            "finished_at": row.get("finished_at"),
+            "created_at": row.get("created_at"),
+            "waiting_approval": row["status"] == "waiting_human",
+        }
+        state_data = _checkpoint_state(run_id)
+        if state_data:
+            validation = state_data.get("validation")
+            data.update({
+                "steps": state_data.get("steps"),
+                "repairs": state_data.get("repairs"),
+                "attempts": state_data.get("attempts"),
+                "validation_passed": None if not validation else bool(validation.get("passed")),
+                "usage": state_data.get("usage"),
+            })
+        return data
+
+    @router.post("/runs/{run_id}/cancel")
+    def web_cancel_run(run_id: str) -> Dict[str, Any]:
+        """页面自用取消接口：停止排队中或执行中的润色任务。"""
+        row = _get_run_or_404(run_id)
+        if row["status"] in TERMINAL_STATUSES:
+            return {
+                "run_id": run_id,
+                "status": row["status"],
+                "cancel_requested": False,
+                "message": "任务已结束，无需取消",
+            }
+        updated = runs_repo.request_cancel(run_id)
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"未知运行：{run_id}")
+        if updated["status"] == STATUS_CANCELLED:
+            runs_repo.append_event(run_id, "run.cancelled", {"status": STATUS_CANCELLED, "cancelled_by": "web"})
+        else:
+            runs_repo.append_event(run_id, "run.cancel_requested", {"cancelled_by": "web"})
+        return {"run_id": run_id, "status": updated["status"], "cancel_requested": True}
+
+    @router.get("/runs/{run_id}/artifacts")
+    def web_artifacts(run_id: str) -> Dict[str, Any]:
+        row = _get_run_or_404(run_id)
+        state_data = _checkpoint_state(run_id)
+        if state_data is None:
+            raise HTTPException(status_code=409, detail="任务尚无结果（可能仍在队列中）")
+        return {
+            "run_id": run_id,
+            "status": row["status"],
+            "draft": state_data.get("draft") or "",
+            "source_text": state_data.get("source_text") or row.get("source_text") or "",
+            "evidence": state_data.get("evidence") or [],
+            "validation": state_data.get("validation"),
+            "usage": state_data.get("usage") or {},
         }
 
     return router

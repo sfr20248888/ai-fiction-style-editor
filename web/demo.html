@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>小说润色系统 · 在线演示</title>
+  <link rel="stylesheet" href="/static/demo.css" />
+  <script src="/static/demo.js" defer></script>
+</head>
+<body>
+  <header class="hero">
+    <div class="hero-inner">
+      <div class="brand-row">
+        <div class="brand">
+          <span class="brand-mark">墨</span>
+          <span>小说润色系统</span>
+        </div>
+        <div class="brand-tags">
+          <span class="pill pill-accent">在线演示</span>
+          <a class="pill pill-ghost" href="https://github.com/sfr20248888/novel-style-polisher" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+        </div>
+      </div>
+      <h1>按你的风格库，把一整章改得像换了个人写的</h1>
+      <p class="hero-sub">
+        演示版只开放「小段整章润色」：选一个公版风格，填入你自己的 DeepSeek Key，
+        就能看到检索证据、提示词组装、质量门禁、自动重试和 Token 用量。
+      </p>
+      <div class="hero-points">
+        <span>RAG 风格检索</span>
+        <span>质量门禁 + 自动重试</span>
+        <span>只读演示数据</span>
+        <span>不保存你的内容</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="notice" aria-live="polite">
+      <strong>隐私说明：</strong>
+      你的 DeepSeek Key 只保存在当前浏览器标签页，随本次请求发送给后端，仅用于调用 DeepSeek；
+      后端不写入数据库、不写日志，润色结果也不会保存到服务器。演示数据与本地完整版隔离。
+    </section>
+
+    <section class="card setup-card" id="setupCard">
+      <div class="card-head">
+        <div>
+          <h2>1. 填写 Key 并选择风格</h2>
+          <p class="muted">没有 Key？到 <a href="https://platform.deepseek.com" target="_blank" rel="noopener noreferrer">DeepSeek 开放平台</a> 申请一个，演示只消耗你自己的额度。</p>
+        </div>
+        <div class="quota-chip" id="quotaChip">今日剩余 -- 次</div>
+      </div>
+
+      <div class="form-grid">
+        <div class="field" id="accessCodeField" hidden>
+          <label for="accessCodeInput">演示访问码</label>
+          <input id="accessCodeInput" type="password" autocomplete="off" placeholder="请输入演示访问码" />
+          <span class="hint">该演示开启了访问码保护，填写后会自动加载演示数据。</span>
+        </div>
+
+        <div class="field">
+          <label for="apiKeyInput">你的 DeepSeek API Key</label>
+          <div class="key-row">
+            <input id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="sk-..." />
+            <button type="button" id="clearKeyBtn" class="btn ghost small">清除</button>
+          </div>
+          <span class="hint" id="keyHint">只存在当前标签页的 sessionStorage，关闭标签页后自动清除。</span>
+        </div>
+
+        <div class="field">
+          <label for="styleSelect">目标风格（公版演示库）</label>
+          <select id="styleSelect" disabled>
+            <option value="">正在加载演示风格…</option>
+          </select>
+          <span class="hint" id="styleHint">风格库内置《三国演义》《西游记》、鲁迅、萧红四组公版文段。</span>
+        </div>
+
+        <div class="field">
+          <label for="polishModeSelect">润色力度</label>
+          <select id="polishModeSelect">
+            <option value="normal">正常润色（保持篇幅）</option>
+            <option value="expand">适度扩写</option>
+            <option value="condense">精简压缩</option>
+          </select>
+          <span class="hint">默认使用「中等」质量门禁：不达标会自动带原因重写一次。</span>
+        </div>
+      </div>
+
+      <div class="field text-field">
+        <div class="label-row">
+          <label for="demoText">要润色的文字（可改成你自己的）</label>
+          <span class="counter" id="charCounter">0 / 500 字</span>
+        </div>
+        <textarea id="demoText" rows="8" placeholder="输入 5~10 段、500 字以内的短文本，或直接使用预填的演示文字。"></textarea>
+        <div class="text-actions">
+          <span class="hint" id="textHint">演示版单次最多 500 字、10 段；不保存结果，也不提供整章批量。</span>
+          <button type="button" id="resetTextBtn" class="btn ghost small">恢复演示文字</button>
+        </div>
+      </div>
+
+      <div class="run-row">
+        <button type="button" id="runBtn" class="btn primary big" disabled>开始演示润色</button>
+        <span class="run-status" id="runStatus">请先填写 DeepSeek Key</span>
+      </div>
+      <div class="error-box" id="errorBox" hidden role="alert"></div>
+    </section>
+
+    <section class="results-section" id="resultsSection" hidden>
+      <div class="section-head">
+        <div>
+          <h2>2. 润色结果</h2>
+          <p class="muted">每段结果旁边都能看到本次 RAG 检索证据、质量门禁结果、自动重试次数和 Token 用量。</p>
+        </div>
+      </div>
+      <div class="summary-grid" id="summaryGrid"></div>
+      <div class="result-list" id="resultList"></div>
+    </section>
+
+    <section class="card tour-card">
+      <div class="card-head">
+        <div>
+          <h2>技术导览：一次润色在系统里经过了什么</h2>
+          <p class="muted">下面五步就是演示结果里展示的信息来源。</p>
+        </div>
+      </div>
+      <ol class="tour-steps">
+        <li>
+          <span class="step-no">1</span>
+          <strong>检索</strong>
+          <p>用 BGE 向量模型把原文和风格库文段编码，按文风贴合度与场景相似度挑出参考片段（RAG）。</p>
+        </li>
+        <li>
+          <span class="step-no">2</span>
+          <strong>提示词</strong>
+          <p>把文风说明书、检索到的参考片段、原文和严格限制拼成提示词，只学写法不抄内容。</p>
+        </li>
+        <li>
+          <span class="step-no">3</span>
+          <strong>大模型</strong>
+          <p>用访客自己的 DeepSeek Key 调用接口完成润色；Key 只在本次请求内存中使用。</p>
+        </li>
+        <li>
+          <span class="step-no">4</span>
+          <strong>质量门禁</strong>
+          <p>检查语义相似度、字数比例和是否几乎照抄原文，判断这次改写是否合格。</p>
+        </li>
+        <li>
+          <span class="step-no">5</span>
+          <strong>重试</strong>
+          <p>首轮不达标时，把失败原因写进提示词自动重写一次，并记录重试次数与最终 Token。</p>
+        </li>
+      </ol>
+      <p class="stack-line">
+        技术栈：FastAPI · PostgreSQL + pgvector · BGE-small-zh · DeepSeek API · 原生 HTML / CSS / JavaScript
+      </p>
+    </section>
+
+    <section class="card work-card">
+      <div class="card-head">
+        <div>
+          <h2>只读演示作品</h2>
+          <p class="muted" id="demoWorkMeta">演示库预置的作品与章节，仅用于展示，不可修改。</p>
+        </div>
+        <span class="pill pill-muted">只读</span>
+      </div>
+      <article class="work-paper">
+        <h3 id="demoChapterTitle">第一章 渡口</h3>
+        <div id="demoChapterContent" class="work-content"></div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>小说润色系统 · 在线演示版（<code>DEMO_MODE=1</code>）</p>
+    <p id="footerLimits">限额：每 IP 每日 20 次 · 单次最多 500 字 / 10 段 · 同时处理 2 段。演示地址只用于简历展示，不公开推广。</p>
+  </footer>
+</body>
+</html>

@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
+from retrieval_utils import is_system_panel
+
 
 class ChapterToolError(Exception):
     """工具层可预期的业务错误，带有 HTTP 状态码，由上层转成 HTTPException。"""
@@ -51,6 +53,10 @@ def _ensure_memory(engine: Any, memory_id: Optional[str]) -> None:
         raise ChapterToolError(404, f"未找到记忆库：{memory_id}")
 
 
+MAX_CHAPTER_TEXT_CHARS = 300_000
+MAX_CHAPTER_PARAGRAPHS = 800
+
+
 def split_chapter_paragraphs(text: str) -> List[str]:
     return [p.strip() for p in re.split(r"\n+", str(text or "").strip()) if len(p.strip()) > 5]
 
@@ -77,13 +83,30 @@ def route_chapter(
     _ensure_enabled_style(fallback, enabled)
     _ensure_memory(engine, memory_id)
 
-    paragraphs = split_chapter_paragraphs(text)
+    raw_text = str(text or "")
+    if len(raw_text) > MAX_CHAPTER_TEXT_CHARS:
+        raise ChapterToolError(
+            413,
+            f"这一章太长了（约 {len(raw_text)} 字，上限 {MAX_CHAPTER_TEXT_CHARS} 字），请按章节拆成几段分别分析润色",
+        )
+    paragraphs = split_chapter_paragraphs(raw_text)
     if not paragraphs:
         raise ChapterToolError(400, "未识别到有效段落，请检查输入文本")
+    if len(paragraphs) > MAX_CHAPTER_PARAGRAPHS:
+        raise ChapterToolError(
+            413,
+            f"这一章有 {len(paragraphs)} 段（上限 {MAX_CHAPTER_PARAGRAPHS} 段），请分成多章再分析润色",
+        )
+
+    batch_predictor = getattr(engine, "predict_paragraph_styles", None)
+    if callable(batch_predictor):
+        predictions = batch_predictor(paragraphs)
+    else:
+        predictions = [engine.predict_paragraph_style(paragraph) for paragraph in paragraphs]
 
     results = []
-    for idx, paragraph in enumerate(paragraphs):
-        predicted, confidence = engine.predict_paragraph_style(paragraph)
+    for idx, (paragraph, prediction) in enumerate(zip(paragraphs, predictions)):
+        predicted, confidence = prediction
         if predicted in enabled:
             suggested_style = predicted
             routed_by = "classifier"
@@ -98,6 +121,7 @@ def route_chapter(
             "predicted_style": predicted,
             "confidence": round(float(confidence), 4),
             "routed_by": routed_by,
+            "is_system_panel": is_system_panel(paragraph),
         })
 
     return {
